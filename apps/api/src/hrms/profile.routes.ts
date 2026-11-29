@@ -8,15 +8,16 @@ import { prisma } from '../config/db.js';
 import { verifyJWT } from '../middleware/auth.middleware.js';
 import {
   DEFAULT_LATE_GRACE_MINUTES,
-  LEAVE_TYPES,
   OFFICE_CLOSE,
   OFFICE_OPEN,
   SELF_FIELDS,
   SHIFT_HOURS,
   STATUS_LABEL,
   isValidShiftStart,
-  leaveApplySchema,
+  documentSchema,
+  leaveRequestSchema,
   normTime,
+  punchSchema,
   selfProfileSchema,
   shiftEndFor,
   shiftStartOptions,
@@ -25,7 +26,17 @@ import {
 } from './hrms-core.js';
 import { holidaysBetween, hrmsTables, leavesQuery, loadOne, upsertProfile } from './hrms-data.js';
 import { audit, h, HttpError, meOf, tablesMissing } from './hrms-http.js';
-import { leaveUsedByType, leaveDaysFor, monthCalendar } from './hrms-service.js';
+import { leaveUsedByType, leaveDaysFor, monthCalendar, employeeHome } from './hrms-service.js';
+import {
+  assessLeave,
+  listDocuments,
+  listLeaveTypes,
+  listNotifications,
+  listPunches,
+  markNotifications,
+  recordPunch,
+  saveDocument,
+} from './hrms-suite.js';
 import { resolveStaffPhoto, saveStaffPhoto, staffPhotoUpload } from './staff-photos.js';
 
 const router = Router();
@@ -71,7 +82,11 @@ router.get(
           })),
           default_grace_minutes: DEFAULT_LATE_GRACE_MINUTES,
         },
-        leave_types: LEAVE_TYPES,
+        leave_types: (await listLeaveTypes()).map((t) => ({
+          key: t.key,
+          label: t.label,
+          annual_quota: t.enforced ? t.annual_quota : null,
+        })),
         status_labels: STATUS_LABEL,
         self_fields: SELF_FIELDS,
         tables: t,
@@ -209,13 +224,20 @@ router.get(
     const month = String(req.query.month || todayIST().slice(0, 7));
     const t = await hrmsTables();
     const cal = await monthCalendar(row, month);
-    const leaves = (await leavesQuery({ who: { source: row.source, id: row.id } })).filter(
+    const who = { source: row.source, id: row.id };
+    const leaves = (await leavesQuery({ who })).filter(
       (l) => l.from_date.slice(0, 7) <= month && l.to_date.slice(0, 7) >= month
+    );
+    const punches = await listPunches(
+      who,
+      cal.days[0]?.date || `${month}-01`,
+      cal.days.at(-1)?.date || `${month}-28`
     );
     res.json({
       success: true,
       data: {
         ...cal,
+        punches,
         leaves,
         shift: { start: row.shift_start, end: row.shift_end, grace: row.late_grace_minutes },
         tables_ready: t.attendance,
@@ -262,7 +284,7 @@ router.post(
   h(async (req, res) => {
     const { me, row } = await myRow(req);
     if (!(await hrmsTables()).leaves) throw tablesMissing('Leave requests');
-    const body = leaveApplySchema.parse(req.body ?? {});
+    const body = leaveRequestSchema.parse(req.body ?? {});
     const minFrom = todayIST().slice(0, 4) + '-01-01';
     if (body.from_date < minFrom)
       throw new HttpError(400, 'Leave can only be requested for this year onwards.');
@@ -276,6 +298,9 @@ router.post(
     const { days } = await leaveDaysFor(row, body.from_date, body.to_date, body.is_half_day);
     if (days <= 0)
       throw new HttpError(400, 'These dates are all week offs or holidays — no leave needed.');
+    const year = Number(body.from_date.slice(0, 4));
+    const balance = await assessLeave(who, body.leave_type, days, year);
+    if (!balance.ok) throw new HttpError(400, balance.error || 'Leave balance is not enough.');
     const result: any = await prisma.$executeRawUnsafe(
       `INSERT INTO hr_leave_requests
          (user_source, user_id, user_name, leave_type, from_date, to_date, is_half_day, half_day_slot, total_days, reason, status)
@@ -302,7 +327,134 @@ router.post(
       summary: `Applied for ${days} day(s) ${body.leave_type} leave`,
       newState: { ...body, total_days: days },
     });
-    res.status(201).json({ success: true, data: created, inserted: Number(result) });
+    res.status(201).json({
+      success: true,
+      data: created,
+      inserted: Number(result),
+      balance: balance.row,
+    });
+  })
+);
+
+router.post(
+  '/me/leaves/preview',
+  h(async (req, res) => {
+    const { row } = await myRow(req);
+    const body = leaveRequestSchema.parse(req.body ?? {});
+    const { days } = await leaveDaysFor(row, body.from_date, body.to_date, !!body.is_half_day);
+    const year = Number(body.from_date.slice(0, 4));
+    const balance = await assessLeave(
+      { source: row.source, id: row.id },
+      body.leave_type,
+      days,
+      year
+    );
+    res.json({
+      success: true,
+      data: {
+        days,
+        ok: days > 0 && balance.ok,
+        error:
+          days <= 0
+            ? 'These dates are all week offs or holidays.'
+            : balance.ok
+              ? null
+              : balance.error,
+        remaining: balance.remaining,
+        allocated: balance.row?.allocated ?? null,
+        used: balance.row?.used ?? 0,
+        pending: balance.row?.pending ?? 0,
+      },
+    });
+  })
+);
+
+router.get(
+  '/me/home',
+  h(async (req, res) => {
+    const { row } = await myRow(req);
+    res.json({ success: true, data: await employeeHome(row) });
+  })
+);
+
+router.post(
+  '/me/punch',
+  h(async (req, res) => {
+    const { me, row } = await myRow(req);
+    const body = punchSchema.parse(req.body ?? {});
+    const result = await recordPunch(row, body, {
+      source: me.ctx.profile.source,
+      id: me.ctx.profile.id,
+      name: me.name,
+    });
+    audit(req, res, me, {
+      module: 'Profile',
+      action: body.action === 'in' ? 'attendance.punch_in' : 'attendance.punch_out',
+      resource: 'hr_attendance_records',
+      resourceId: `${row.source}:${row.id}:${todayIST()}`,
+      summary: `GPS punch ${body.action} at ${result.address}`,
+      newState: {
+        action: body.action,
+        geofence: result.geofence,
+        address_source: result.address_source,
+      },
+    });
+    res.json({ success: true, data: result });
+  })
+);
+
+router.get(
+  '/me/documents',
+  h(async (req, res) => {
+    const { row } = await myRow(req);
+    res.json({
+      success: true,
+      data: await listDocuments({ source: row.source, id: row.id }),
+    });
+  })
+);
+
+router.post(
+  '/me/documents',
+  h(async (req, res) => {
+    const { me, row } = await myRow(req);
+    const body = documentSchema.parse(req.body ?? {});
+    const saved = await saveDocument(
+      { source: row.source, id: row.id },
+      { doc_type: body.doc_type, number: body.number, label: body.label }
+    );
+    audit(req, res, me, {
+      module: 'Profile',
+      action: 'document.submit',
+      resource: 'hr_employee_documents',
+      resourceId: saved.id,
+      summary: `Submitted ${body.doc_type} for verification`,
+      newState: {
+        doc_type: saved.doc_type,
+        masked_number: saved.masked_number,
+        status: saved.status,
+      },
+    });
+    res.status(201).json({ success: true, data: saved });
+  })
+);
+
+router.get(
+  '/me/notifications',
+  h(async (req, res) => {
+    const { row } = await myRow(req);
+    const notes = await listNotifications({ source: row.source, id: row.id });
+    res.json({ success: true, data: notes, unread: notes.filter((n) => !n.is_read).length });
+  })
+);
+
+router.post(
+  '/me/notifications/read',
+  h(async (req, res) => {
+    const { row } = await myRow(req);
+    const id = Number(req.body?.id) || undefined;
+    await markNotifications({ source: row.source, id: row.id }, id);
+    res.json({ success: true });
   })
 );
 

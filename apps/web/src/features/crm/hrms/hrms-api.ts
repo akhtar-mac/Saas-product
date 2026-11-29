@@ -100,6 +100,7 @@ export interface MonthSummary {
   unmarked: number;
   late_days: number;
   late_minutes_total: number;
+  hours?: number;
 }
 export interface Holiday {
   id: number;
@@ -130,11 +131,15 @@ export interface LeaveRequest {
   review_remark: string | null;
   created_at: string;
 }
-/** Days used per leave type this year (no quota / balance — none exists). */
+/** Days used, reserved and remaining. allocated null means no quota. */
 export interface LeaveUsed {
   key: string;
   label: string;
   used: number;
+  pending?: number;
+  allocated?: number | null;
+  remaining?: number | null;
+  enforced?: boolean;
 }
 
 // ─── Formatting (India) ──────────────────────────────────────────────────────
