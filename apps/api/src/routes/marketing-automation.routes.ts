@@ -1,7 +1,17 @@
 import { Router } from 'express';
 import { prisma } from '../config/db.js';
 import { verifyJWT } from '../middleware/auth.middleware.js';
-import { getPublicBrand } from '../services/tenant-settings.service.js';
+import { getPublicBrand, getServerIntegrations } from '../services/tenant-settings.service.js';
+import { accountCards, createPostizClient } from '../services/postiz.adapter.js';
+import {
+  readMemory,
+  readPolicies,
+  readPostingEnabled,
+  writeMemory,
+  writePolicy,
+  writePostingEnabled,
+} from '../services/marketing-store.js';
+import { runCoach } from '../services/marketing-worker.js';
 import {
   CHANNELS,
   DEMO_APPROVALS,
@@ -531,6 +541,90 @@ router.put('/guardrails', async (req, res) => {
     );
   }
   res.json({ success: true, data: await guardrails(), executionMode: 'dry_run' });
+});
+
+router.get('/accounts', async (_req, res) => {
+  const config = await getServerIntegrations();
+  const client = createPostizClient(config.postizBaseUrl, config.postizApiKey);
+  if (!client.configured) {
+    res.json({ success: true, configured: false, data: accountCards(false, [], null) });
+    return;
+  }
+  const listed = await client.listIntegrations();
+  res.json({
+    success: true,
+    configured: true,
+    data: accountCards(true, listed.ok ? listed.rows : [], listed.ok ? null : listed.error),
+  });
+});
+
+router.post('/accounts/:id/connect', async (req, res) => {
+  const config = await getServerIntegrations();
+  const client = createPostizClient(config.postizBaseUrl, config.postizApiKey);
+  if (!client.configured) {
+    res.status(409).json({ success: false, error: 'Postiz is not configured.' });
+    return;
+  }
+  const result = await client.connectUrl(String(req.params.id));
+  if (!result.ok) {
+    res.status(502).json({ success: false, error: result.error });
+    return;
+  }
+  res.json({ success: true, url: result.url });
+});
+
+router.get('/coach', async (_req, res) => {
+  const memory = await readMemory().catch(() => ({
+    brand: '',
+    offers: '',
+    audience: '',
+    learnings: '',
+  }));
+  const config = await getServerIntegrations();
+  const focus = await prisma
+    .$queryRawUnsafe<any[]>(`SELECT * FROM ma_focus_items ORDER BY id DESC LIMIT 3`)
+    .catch(() => []);
+  res.json({
+    success: true,
+    ollamaConfigured: Boolean(config.ollamaBaseUrl && config.ollamaModel),
+    worker: process.env.MARKETING_AUTOMATION_WORKER === 'on',
+    memory,
+    focus,
+  });
+});
+
+router.put('/coach', async (req, res) => {
+  await writeMemory({
+    brand: String(req.body?.brand || ''),
+    offers: String(req.body?.offers || ''),
+    audience: String(req.body?.audience || ''),
+    learnings: String(req.body?.learnings || ''),
+  });
+  res.json({ success: true, memory: await readMemory() });
+});
+
+router.post('/coach/run', async (_req, res) => {
+  const plan = await runCoach(new Date());
+  res.json({ success: true, data: plan });
+});
+
+router.get('/posting', async (_req, res) => {
+  const [policies, postingEnabled] = await Promise.all([readPolicies(), readPostingEnabled()]);
+  res.json({ success: true, postingEnabled, policies });
+});
+
+router.put('/posting', async (req, res) => {
+  if (req.body?.postingEnabled !== undefined) {
+    await writePostingEnabled(Boolean(req.body.postingEnabled));
+  }
+  if (Array.isArray(req.body?.policies)) {
+    for (const policy of req.body.policies) {
+      const mode = policy.mode === 'auto' ? 'auto' : 'needs_approval';
+      await writePolicy(String(policy.channel), Boolean(policy.enabled), mode);
+    }
+  }
+  const [policies, postingEnabled] = await Promise.all([readPolicies(), readPostingEnabled()]);
+  res.json({ success: true, postingEnabled, policies });
 });
 
 export default router;

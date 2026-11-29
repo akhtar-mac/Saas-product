@@ -2,9 +2,9 @@ name: CI Quality Gate & Type Check
 
 on:
   push:
-    branches: [main, staging]
+    branches: [main, staging, cursor/marketing-coach-postiz-3cbf]
   pull_request:
-    branches: [main]
+    branches: [main, cursor/white-label-marketing-3cbf]
 
 jobs:
   validate:
