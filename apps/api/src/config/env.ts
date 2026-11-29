@@ -22,6 +22,10 @@ export const env = {
   // Old desktop-client endpoints (/api/log-event, /api/upload-screenshot, ...).
   // Off by default: the installed client keeps posting to etaxwala.com (same DB).
   DESKTRACK_CLIENT_API_ENABLED: process.env.DESKTRACK_CLIENT_API_ENABLED === 'true',
+  // GPS punch addresses. "none" keeps the raw coordinates. No default key.
+  HRMS_GEOCODE_PROVIDER: process.env.HRMS_GEOCODE_PROVIDER || 'none',
+  HRMS_GEOCODE_API_KEY: process.env.HRMS_GEOCODE_API_KEY || '',
+  HRMS_DOCUMENT_PEPPER: process.env.HRMS_DOCUMENT_PEPPER || '',
 };
 // Production must never run on the development JWT secret.
 if (env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || env.JWT_SECRET === 'dev-secret')) {

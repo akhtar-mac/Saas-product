@@ -1,9 +1,11 @@
 /**
- * Pure HRMS rules (no database): shifts, late minutes, leave day counting,
- * monthly summary and input validation. Kept separate so it is unit-tested.
+ * Pure HRMS rules (no database): shifts, late and early minutes, geofence,
+ * leave balances, document masking, monthly summary and input validation.
+ * Kept separate so it is unit-tested.
  *
  * All dates are IST calendar dates as 'YYYY-MM-DD'; times are 'HH:MM' (IST).
  */
+import { createHash } from 'crypto';
 import { z } from 'zod';
 
 // ─── Shifts ──────────────────────────────────────────────────────────────────
@@ -81,6 +83,211 @@ export function lateMinutes(
   return c - s;
 }
 
+/**
+ * Minutes left before shift end, once the person has gone past the grace
+ * window. Grace is a cut-off, not a deduction: end 18:30, 30 min grace,
+ * out at 17:59 -> 31 min early. Overnight shifts (end <= start) treat the
+ * end as the next day. No shift end or no check-out -> null.
+ */
+export function earlyLeaveMinutes(
+  shiftEnd: string | null | undefined,
+  checkOut: string | null | undefined,
+  graceMinutes: number = 0,
+  shiftStart?: string | null
+): number | null {
+  if (!shiftEnd || !checkOut) return null;
+  let end = toMinutes(shiftEnd);
+  let out = toMinutes(checkOut);
+  if (Number.isNaN(end) || Number.isNaN(out)) return null;
+  const start = shiftStart ? toMinutes(shiftStart) : NaN;
+  if (!Number.isNaN(start) && end <= start) {
+    end += 1440;
+    if (out < start) out += 1440;
+  }
+  const grace = Number.isFinite(graceMinutes) ? Math.max(0, graceMinutes) : 0;
+  if (out >= end - grace) return 0;
+  return end - out;
+}
+
+/** Minutes between check-in and check-out. A check-out before check-in counts as overnight. */
+export function workedMinutes(
+  checkIn: string | null | undefined,
+  checkOut: string | null | undefined
+): number | null {
+  if (!checkIn || !checkOut) return null;
+  let a = toMinutes(checkIn);
+  let b = toMinutes(checkOut);
+  if (Number.isNaN(a) || Number.isNaN(b)) return null;
+  if (b < a) b += 1440;
+  return b - a;
+}
+
+export function nowISTClock(now: Date = new Date()): string {
+  return new Date(now.getTime() + 330 * 60000).toISOString().slice(11, 16);
+}
+
+/** Whole seconds since check-in, using the IST clock. Minute precision from HH:MM. */
+export function openSessionSeconds(checkIn: string, now: Date = new Date()): number {
+  const start = toMinutes(checkIn);
+  const cur = toMinutes(nowISTClock(now));
+  if (Number.isNaN(start) || Number.isNaN(cur)) return 0;
+  let diff = cur - start;
+  if (diff < 0) diff += 1440;
+  return diff * 60;
+}
+
+export function formatCoordinates(lat: number, lng: number): string {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return '';
+  const ns = lat >= 0 ? 'N' : 'S';
+  const ew = lng >= 0 ? 'E' : 'W';
+  return `${Math.abs(lat).toFixed(5)}° ${ns}, ${Math.abs(lng).toFixed(5)}° ${ew}`;
+}
+
+/** Great-circle distance in metres. */
+export function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371000;
+  const rad = (d: number) => (d * Math.PI) / 180;
+  const dLat = rad(lat2 - lat1);
+  const dLng = rad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+export type GeofenceMode = 'off' | 'flag' | 'block';
+
+export function geofenceDecision(input: {
+  lat: number;
+  lng: number;
+  branch: { lat: number; lng: number; radiusMeters: number } | null;
+  mode: GeofenceMode;
+}): { inside: boolean | null; distanceMeters: number | null; outcome: 'allow' | 'flag' | 'block' } {
+  const branch = input.branch;
+  if (
+    input.mode === 'off' ||
+    !branch ||
+    !Number.isFinite(branch.lat) ||
+    !Number.isFinite(branch.lng) ||
+    !Number.isFinite(branch.radiusMeters)
+  ) {
+    return { inside: null, distanceMeters: null, outcome: 'allow' };
+  }
+  const distanceMeters = Math.round(haversineMeters(input.lat, input.lng, branch.lat, branch.lng));
+  const inside = distanceMeters <= branch.radiusMeters;
+  if (inside) return { inside: true, distanceMeters, outcome: 'allow' };
+  if (input.mode === 'block') return { inside: false, distanceMeters, outcome: 'block' };
+  return { inside: false, distanceMeters, outcome: 'flag' };
+}
+
+export const DOC_TYPES = [
+  { key: 'aadhaar', label: 'Aadhaar' },
+  { key: 'pan', label: 'PAN' },
+  { key: 'offer_letter', label: 'Offer letter' },
+  { key: 'passport', label: 'Passport' },
+  { key: 'bank', label: 'Bank proof' },
+  { key: 'other', label: 'Other' },
+] as const;
+export const DOC_TYPE_KEYS = DOC_TYPES.map((d) => d.key);
+
+/** Letters and digits only, upper case. */
+export function compactDocumentNumber(raw: string): string {
+  return String(raw || '')
+    .replace(/[^0-9A-Za-z]/g, '')
+    .toUpperCase();
+}
+
+/**
+ * Always mask a document number. Aadhaar-style 12 digits become
+ * XXXX-XXXX-1234. Anything else keeps only the last 4 characters visible.
+ */
+export function maskDocumentNumber(raw: string): string {
+  const compact = compactDocumentNumber(raw);
+  if (!compact) return '';
+  if (compact.length < 4) return 'XXXX';
+  const last4 = compact.slice(-4);
+  if (/^\d{12}$/.test(compact)) return `XXXX-XXXX-${last4}`;
+  if (/^[A-Z]{5}\d{4}[A-Z]$/.test(compact)) return `XXXXXX${last4}`;
+  return `XXXX-XXXX-${last4}`;
+}
+
+/**
+ * What may be stored: a mask, the last 4 characters, and a hash.
+ * The full number is not part of the result.
+ */
+export function documentRecord(
+  raw: string,
+  pepper: string
+): {
+  masked: string;
+  last4: string;
+  hash: string;
+} {
+  const compact = compactDocumentNumber(raw);
+  const hash = createHash('sha256').update(`${pepper}\0${compact}`).digest('hex');
+  return {
+    masked: maskDocumentNumber(compact),
+    last4: compact.slice(-4),
+    hash,
+  };
+}
+
+export function documentPepper(): string {
+  return process.env.HRMS_DOCUMENT_PEPPER || 'hrms-document-v1';
+}
+
+/** null allocated = no quota (unlimited). Pending requests reserve days. */
+export function leaveBalanceCheck(input: {
+  allocated: number | null;
+  used: number;
+  pending: number;
+  requested: number;
+}): { ok: boolean; remaining: number | null; error?: string } {
+  const requested = Math.round(input.requested * 10) / 10;
+  if (!(requested > 0)) {
+    return { ok: false, remaining: null, error: 'These dates do not use any leave days.' };
+  }
+  if (input.allocated === null || input.allocated === undefined) {
+    return { ok: true, remaining: null };
+  }
+  const remaining =
+    Math.round((Number(input.allocated) - Number(input.used) - Number(input.pending)) * 10) / 10;
+  if (requested > remaining + 1e-9) {
+    const left = Math.max(0, remaining);
+    return {
+      ok: false,
+      remaining: left,
+      error: `This request needs ${requested} day(s) but only ${left} day(s) remain.`,
+    };
+  }
+  return { ok: true, remaining: Math.round((remaining - requested) * 10) / 10 };
+}
+
+export type TodayBucket =
+  'in' | 'out' | 'late' | 'leave' | 'absent' | 'holiday' | 'off' | 'unmarked';
+
+/** Who is in, out, late or on leave for the HR today board. */
+export function todayBucket(input: {
+  status: AttendanceStatus | null;
+  checkIn: string | null;
+  checkOut: string | null;
+  lateMinutes: number | null;
+  suggested?: 'holiday' | 'week_off' | 'leave' | null;
+}): TodayBucket {
+  if (input.status === 'leave' || (input.suggested === 'leave' && !input.checkIn)) return 'leave';
+  if (input.status === 'holiday' || (input.suggested === 'holiday' && !input.checkIn))
+    return 'holiday';
+  if (input.status === 'week_off' || (input.suggested === 'week_off' && !input.checkIn))
+    return 'off';
+  if (input.status === 'absent') return 'absent';
+  const late = (input.lateMinutes ?? 0) > 0 || input.status === 'late';
+  if (input.checkIn && !input.checkOut) return late ? 'late' : 'in';
+  if (input.checkIn && input.checkOut) return late ? 'late' : 'out';
+  if (input.status === 'present' || input.status === 'wfh' || input.status === 'half_day') {
+    return input.checkOut ? (late ? 'late' : 'out') : late ? 'late' : 'in';
+  }
+  return 'unmarked';
+}
+
 // ─── Statuses ────────────────────────────────────────────────────────────────
 export const ATTENDANCE_STATUSES = [
   'present',
@@ -125,11 +332,19 @@ export const LEAVE_TYPES = [
 ] as const;
 export const LEAVE_TYPE_KEYS = LEAVE_TYPES.map((l) => l.key) as string[];
 
-/*
- * No leave quotas: the company has no fixed yearly limits, so the app only shows
- * days used per leave type. Nothing is enforced. (If quotas are wanted later, add
- * a quota map here and compare in hrms-service.leaveUsedByType.)
+/**
+ * Default yearly quotas. null = unlimited (no block). HR can change these in
+ * hr_leave_types, and can override one person in hr_leave_balances.
+ * Pending requests reserve days so two applications cannot spend the same balance.
  */
+export const DEFAULT_LEAVE_QUOTAS: Record<string, number | null> = {
+  CL: 12,
+  SL: 8,
+  EL: 15,
+  LWP: null,
+  COMP_OFF: 4,
+  OTHER: null,
+};
 
 /**
  * When HR saves a mark: a 'present' with a late check-in becomes 'late';
@@ -385,3 +600,91 @@ export const hrProfileSchema = selfProfileSchema.extend({
     .optional(),
   id_card_status: z.enum(['active', 'suspended', 'exited']).optional(),
 });
+
+export const shiftSchema = z
+  .object({
+    name: z.string().trim().min(2).max(80),
+    start_time: z.string(),
+    end_time: z.string(),
+    grace_minutes: z.coerce.number().int().min(0).max(120).default(30),
+  })
+  .refine(
+    (v) => {
+      const a = normTime(v.start_time);
+      const b = normTime(v.end_time);
+      return !!a && !!b && a !== b;
+    },
+    { message: 'Start and end must be different times (HH:MM).', path: ['end_time'] }
+  );
+
+export const branchSchema = z
+  .object({
+    name: z.string().trim().min(2).max(120),
+    address: z.union([z.string().trim().max(300), z.null()]).optional(),
+    latitude: z.union([z.coerce.number().min(-90).max(90), z.null()]).optional(),
+    longitude: z.union([z.coerce.number().min(-180).max(180), z.null()]).optional(),
+    radius_meters: z.coerce.number().int().min(20).max(10000).default(150),
+    geofence_mode: z.enum(['off', 'flag', 'block']).default('flag'),
+  })
+  .refine((v) => (v.latitude == null) === (v.longitude == null), {
+    message: 'Latitude and longitude must be set together.',
+    path: ['longitude'],
+  });
+
+export const punchSchema = z.object({
+  action: z.enum(['in', 'out']),
+  latitude: z.coerce.number().min(-90).max(90),
+  longitude: z.coerce.number().min(-180).max(180),
+  accuracy: z.coerce.number().min(0).max(50000).optional(),
+});
+
+export const documentSchema = z
+  .object({
+    doc_type: z.enum(DOC_TYPE_KEYS as [string, ...string[]]),
+    number: z.string().trim().max(40).optional().default(''),
+    label: z.string().trim().max(80).optional(),
+  })
+  .superRefine((v, ctx) => {
+    const compact = compactDocumentNumber(v.number || '');
+    if (v.doc_type === 'aadhaar' && !/^\d{12}$/.test(compact)) {
+      ctx.addIssue({ code: 'custom', message: 'Aadhaar must be 12 digits.', path: ['number'] });
+    } else if (v.doc_type === 'pan' && !/^[A-Z]{5}\d{4}[A-Z]$/.test(compact)) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'PAN must look like ABCDE1234F.',
+        path: ['number'],
+      });
+    } else if (v.doc_type !== 'offer_letter' && v.doc_type !== 'other' && compact.length < 4) {
+      ctx.addIssue({ code: 'custom', message: 'Enter the document number.', path: ['number'] });
+    }
+  });
+
+/** Leave apply that also accepts a leave type HR added later (checked against the table). */
+export const leaveRequestSchema = z
+  .object({
+    leave_type: z
+      .string()
+      .trim()
+      .regex(/^[A-Z][A-Z0-9_]{1,19}$/, 'Pick a leave type'),
+    from_date: z.string().refine(isISODate, 'From date must be YYYY-MM-DD'),
+    to_date: z.string().refine(isISODate, 'To date must be YYYY-MM-DD'),
+    is_half_day: z.boolean().optional().default(false),
+    half_day_slot: z.union([z.enum(['first_half', 'second_half']), z.null()]).optional(),
+    reason: z.string().trim().min(3, 'Please write a short reason').max(1000),
+  })
+  .refine((v) => v.to_date >= v.from_date, {
+    message: 'To date cannot be before from date',
+    path: ['to_date'],
+  })
+  .refine((v) => !v.is_half_day || v.from_date === v.to_date, {
+    message: 'A half day must be a single date',
+    path: ['is_half_day'],
+  })
+  .refine((v) => !v.is_half_day || !!v.half_day_slot, {
+    message: 'Pick first half or second half',
+    path: ['half_day_slot'],
+  })
+  .refine((v) => eachDate(v.from_date, v.to_date).length <= 60, {
+    message: 'One request can cover at most 60 days',
+    path: ['to_date'],
+  });
