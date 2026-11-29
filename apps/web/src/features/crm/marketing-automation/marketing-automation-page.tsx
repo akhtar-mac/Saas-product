@@ -61,6 +61,9 @@ interface Overview {
 
 const TABS = [
   'Overview',
+  'Accounts',
+  'Coach',
+  'Posting',
   'Channels',
   'Inbox',
   'Brand Brain',
@@ -104,6 +107,20 @@ export default function MarketingAutomationPage() {
   const [cap, setCap] = useState(0);
   const [brain, setBrain] = useState<Record<string, string>>({});
   const [guards, setGuards] = useState<Record<string, unknown>>({});
+  const [accounts, setAccounts] = useState<
+    { id: string; label: string; status: string; accountName: string; detail: string }[]
+  >([]);
+  const [accountsConfigured, setAccountsConfigured] = useState(false);
+  const [coach, setCoach] = useState<{
+    ollamaConfigured: boolean;
+    worker: boolean;
+    memory: { brand: string; offers: string; audience: string; learnings: string };
+    focus: { id: number; title: string; reason: string; source: string }[];
+  } | null>(null);
+  const [policies, setPolicies] = useState<{ channel: string; enabled: boolean; mode: string }[]>(
+    []
+  );
+  const [postingEnabled, setPostingEnabled] = useState(false);
   const [editId, setEditId] = useState<number | null>(null);
   const [editBody, setEditBody] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
@@ -138,6 +155,14 @@ export default function MarketingAutomationPage() {
     setCap(Number(ads.dailySpendCap || ov.data?.dailySpendCap || 0));
     setBrain(mind.data || {});
     setGuards(rail.data || {});
+    const accountsBody = await get('/accounts');
+    setAccountsConfigured(Boolean(accountsBody.configured));
+    setAccounts(accountsBody.data || []);
+    const coachBody = await get('/coach');
+    setCoach(coachBody);
+    const postingBody = await get('/posting');
+    setPostingEnabled(Boolean(postingBody.postingEnabled));
+    setPolicies(postingBody.policies || []);
   };
 
   useEffect(() => {
@@ -159,6 +184,7 @@ export default function MarketingAutomationPage() {
     }
     setNotice(json.message || json.note || 'Saved in dry-run. Nothing was sent.');
     await load();
+    return json;
   };
 
   const filtered = useMemo(
@@ -278,6 +304,184 @@ export default function MarketingAutomationPage() {
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {tab === 'Accounts' && (
+        <div className="space-y-3">
+          {!accountsConfigured ? (
+            <p className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              Postiz is not configured. Set POSTIZ_BASE_URL and POSTIZ_API_KEY, or save them under
+              Workspace settings → Automation.
+            </p>
+          ) : null}
+          <div className="grid gap-3 md:grid-cols-2">
+            {accounts.map((account) => (
+              <article
+                key={account.id}
+                className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-slate-800">{account.label}</h2>
+                  <Badge
+                    tone={
+                      account.status === 'connected'
+                        ? 'green'
+                        : account.status === 'error'
+                          ? 'rose'
+                          : account.status === 'not_configured'
+                            ? 'amber'
+                            : 'blue'
+                    }
+                  >
+                    {account.status.replace(/_/g, ' ')}
+                  </Badge>
+                </div>
+                <p className="text-xs text-slate-500">{account.accountName || account.detail}</p>
+                <button
+                  type="button"
+                  disabled={!accountsConfigured}
+                  className="rounded-lg bg-[#1E3A8A] px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+                  onClick={() =>
+                    act(`/accounts/${account.id}/connect`).then((body) => {
+                      const url = (body as { url?: string })?.url;
+                      if (url) window.open(url, '_blank', 'noopener');
+                    })
+                  }
+                >
+                  Connect
+                </button>
+              </article>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'Coach' && coach && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-3">
+          <div className="flex flex-wrap gap-2">
+            <Badge tone={coach.ollamaConfigured ? 'green' : 'amber'}>
+              {coach.ollamaConfigured ? 'Ollama configured' : 'Ollama not configured'}
+            </Badge>
+            <Badge>{coach.worker ? 'Daily worker on' : 'Daily worker off'}</Badge>
+          </div>
+          {!coach.ollamaConfigured ? (
+            <p className="text-xs text-amber-800">
+              The 8:00 IST run will use labeled rule-based suggestions until OLLAMA_BASE_URL and
+              OLLAMA_MODEL are set.
+            </p>
+          ) : null}
+          {(['brand', 'offers', 'audience', 'learnings'] as const).map((key) => (
+            <label key={key} className="block space-y-1">
+              <span className="text-xs font-semibold capitalize text-slate-700">{key}</span>
+              <textarea
+                className="w-full min-h-16 rounded-lg border border-slate-200 p-2 text-sm"
+                value={coach.memory?.[key] || ''}
+                onChange={(e) =>
+                  setCoach((prev) =>
+                    prev ? { ...prev, memory: { ...prev.memory, [key]: e.target.value } } : prev
+                  )
+                }
+              />
+            </label>
+          ))}
+          <div className="flex gap-2">
+            <button
+              type="button"
+              className="rounded-lg bg-[#1E3A8A] px-4 py-2 text-sm font-semibold text-white"
+              onClick={() =>
+                fetch(`${API_BASE_URL}/v1/crm/marketing-automation/coach`, {
+                  method: 'PUT',
+                  headers,
+                  body: JSON.stringify(coach.memory),
+                }).then(() => setNotice('Coach memory saved.'))
+              }
+            >
+              Save memory
+            </button>
+            <button
+              type="button"
+              className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold"
+              onClick={() => act('/coach/run').then(() => load())}
+            >
+              Run coach now
+            </button>
+          </div>
+          <ul className="space-y-2">
+            {(coach.focus || []).map((item) => (
+              <li key={item.id} className="rounded-xl border border-slate-200 p-3 text-xs">
+                <p className="font-semibold text-slate-800">{item.title}</p>
+                <p className="text-slate-500">{item.reason}</p>
+                <Badge tone={item.source === 'rules' ? 'amber' : 'green'}>{item.source}</Badge>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {tab === 'Posting' && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-3">
+          <label className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+            <input
+              type="checkbox"
+              checked={postingEnabled}
+              onChange={(e) => setPostingEnabled(e.target.checked)}
+            />
+            Master posting switch
+          </label>
+          <p className="text-xs text-slate-500">
+            Off by default. WhatsApp, SMS, email, and paid stay off until you enable that row. Quiet
+            hours and caps are still enforced on the server.
+          </p>
+          {policies.map((policy, index) => (
+            <div
+              key={policy.channel}
+              className="grid grid-cols-[1fr_auto_auto] items-center gap-2 text-xs"
+            >
+              <span className="font-semibold text-slate-700">{policy.channel}</span>
+              <label className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={policy.enabled}
+                  onChange={(e) =>
+                    setPolicies((prev) =>
+                      prev.map((row, i) =>
+                        i === index ? { ...row, enabled: e.target.checked } : row
+                      )
+                    )
+                  }
+                />
+                On
+              </label>
+              <select
+                className="rounded-lg border border-slate-200 px-2 py-1"
+                value={policy.mode}
+                onChange={(e) =>
+                  setPolicies((prev) =>
+                    prev.map((row, i) => (i === index ? { ...row, mode: e.target.value } : row))
+                  )
+                }
+              >
+                <option value="needs_approval">Needs approval</option>
+                <option value="auto">Auto</option>
+              </select>
+            </div>
+          ))}
+          <button
+            type="button"
+            className="rounded-lg bg-[#1E3A8A] px-4 py-2 text-sm font-semibold text-white"
+            onClick={() =>
+              fetch(`${API_BASE_URL}/v1/crm/marketing-automation/posting`, {
+                method: 'PUT',
+                headers,
+                body: JSON.stringify({ postingEnabled, policies }),
+              }).then(() =>
+                setNotice('Posting rules saved. The server still applies quiet hours and caps.')
+              )
+            }
+          >
+            Save posting rules
+          </button>
         </div>
       )}
 

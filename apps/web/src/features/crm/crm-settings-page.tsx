@@ -36,6 +36,9 @@ interface SettingsForm {
   smtpUser: string;
   smtpFromEmail: string;
   smtpFromName: string;
+  postizBaseUrl: string;
+  ollamaBaseUrl: string;
+  ollamaModel: string;
 }
 
 const EMPTY: SettingsForm = {
@@ -70,9 +73,12 @@ const EMPTY: SettingsForm = {
   smtpUser: '',
   smtpFromEmail: '',
   smtpFromName: '',
+  postizBaseUrl: '',
+  ollamaBaseUrl: '',
+  ollamaModel: '',
 };
 
-const TABS = ['Branding', 'Domain', 'Payments', 'Messaging'] as const;
+const TABS = ['Branding', 'Domain', 'Payments', 'Messaging', 'Automation'] as const;
 
 function Field({
   label,
@@ -128,6 +134,8 @@ export default function CrmSettingsPage() {
       whatsappToken: data.whatsappToken,
       smsApiKey: data.smsApiKey,
       smtpPass: data.smtpPass,
+      postizApiKey: data.postizApiKey,
+      ollamaApiKey: data.ollamaApiKey,
     });
   };
 
@@ -156,6 +164,18 @@ export default function CrmSettingsPage() {
         bankAccounts,
       };
       delete payload.bankAccountsText;
+      for (const key of [
+        'razorpayKeyId',
+        'razorpayKeySecret',
+        'razorpayWebhookSecret',
+        'whatsappToken',
+        'smsApiKey',
+        'smtpPass',
+        'postizApiKey',
+        'ollamaApiKey',
+      ]) {
+        delete payload[key];
+      }
       for (const [key, value] of Object.entries(secretDraft)) {
         if (value.trim()) payload[key] = value.trim();
       }
@@ -556,6 +576,40 @@ export default function CrmSettingsPage() {
               Status checks confirm that a value is stored. They do not log in to the provider or
               send a message.
             </p>
+          </div>
+        )}
+
+        {tab === 'Automation' && (
+          <div className="grid gap-3 md:grid-cols-2">
+            <Field
+              label="Postiz base URL"
+              hint="Example: http://127.0.0.1:4007. The public API path is added for you."
+            >
+              <input
+                className={inputClass}
+                value={form.postizBaseUrl}
+                onChange={(e) => set('postizBaseUrl', e.target.value)}
+              />
+            </Field>
+            {secretBox('postizApiKey', 'Postiz API key')}
+            <Field
+              label="Ollama base URL"
+              hint="Local or Ollama Cloud. Example: http://127.0.0.1:11434"
+            >
+              <input
+                className={inputClass}
+                value={form.ollamaBaseUrl}
+                onChange={(e) => set('ollamaBaseUrl', e.target.value)}
+              />
+            </Field>
+            <Field label="Ollama model">
+              <input
+                className={inputClass}
+                value={form.ollamaModel}
+                onChange={(e) => set('ollamaModel', e.target.value)}
+              />
+            </Field>
+            {secretBox('ollamaApiKey', 'Ollama API key (optional)')}
           </div>
         )}
 

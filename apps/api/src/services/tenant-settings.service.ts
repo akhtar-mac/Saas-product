@@ -60,6 +60,11 @@ export interface AdminSettings extends PublicBrand {
   smtpPass: SecretStatus;
   smtpFromEmail: string;
   smtpFromName: string;
+  postizBaseUrl: string;
+  postizApiKey: SecretStatus;
+  ollamaBaseUrl: string;
+  ollamaModel: string;
+  ollamaApiKey: SecretStatus;
 }
 
 const SECRET_FIELDS = [
@@ -69,6 +74,8 @@ const SECRET_FIELDS = [
   'whatsapp_token',
   'sms_api_key',
   'smtp_pass',
+  'postiz_api_key',
+  'ollama_api_key',
 ] as const;
 
 type SecretField = (typeof SECRET_FIELDS)[number];
@@ -206,12 +213,40 @@ CREATE TABLE IF NOT EXISTS tenant_settings (
   smtp_pass TEXT NULL,
   smtp_from_email VARCHAR(200) NULL,
   smtp_from_name VARCHAR(200) NULL,
+  postiz_base_url VARCHAR(300) NULL,
+  postiz_api_key TEXT NULL,
+  ollama_base_url VARCHAR(300) NULL,
+  ollama_model VARCHAR(120) NULL,
+  ollama_api_key TEXT NULL,
   updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`;
 
+async function ensureIntegrationColumns(): Promise<void> {
+  const columns: [string, string][] = [
+    ['postiz_base_url', 'VARCHAR(300) NULL'],
+    ['postiz_api_key', 'TEXT NULL'],
+    ['ollama_base_url', 'VARCHAR(300) NULL'],
+    ['ollama_model', 'VARCHAR(120) NULL'],
+    ['ollama_api_key', 'TEXT NULL'],
+  ];
+  for (const [name, definition] of columns) {
+    const rows = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT 1 AS ok FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tenant_settings' AND COLUMN_NAME = ?`,
+      name
+    );
+    if (!rows.length) {
+      await prisma.$executeRawUnsafe(
+        `ALTER TABLE tenant_settings ADD COLUMN \`${name}\` ${definition}`
+      );
+    }
+  }
+}
+
 async function ensureTable(): Promise<void> {
   await prisma.$executeRawUnsafe(CREATE_SQL);
+  await ensureIntegrationColumns();
   const existing = await prisma.$queryRawUnsafe<any[]>(
     `SELECT id FROM tenant_settings WHERE id = 1`
   );
@@ -305,6 +340,28 @@ export async function getAdminSettings(): Promise<AdminSettings> {
     smtpPass: secretOf(row, 'smtp_pass'),
     smtpFromEmail: row.smtp_from_email || '',
     smtpFromName: row.smtp_from_name || '',
+    postizBaseUrl: row.postiz_base_url || process.env.POSTIZ_BASE_URL || '',
+    postizApiKey: process.env.POSTIZ_API_KEY
+      ? maskSecret(process.env.POSTIZ_API_KEY)
+      : secretOf(row, 'postiz_api_key'),
+    ollamaBaseUrl: row.ollama_base_url || process.env.OLLAMA_BASE_URL || '',
+    ollamaModel: row.ollama_model || process.env.OLLAMA_MODEL || '',
+    ollamaApiKey: process.env.OLLAMA_API_KEY
+      ? maskSecret(process.env.OLLAMA_API_KEY)
+      : secretOf(row, 'ollama_api_key'),
+  };
+}
+
+export async function getServerIntegrations() {
+  const row = (await readRow().catch(() => memory)) || {};
+  const envKey = process.env.POSTIZ_API_KEY || '';
+  const envOllama = process.env.OLLAMA_API_KEY || '';
+  return {
+    postizBaseUrl: process.env.POSTIZ_BASE_URL || row.postiz_base_url || '',
+    postizApiKey: envKey || openSecret(row.postiz_api_key),
+    ollamaBaseUrl: process.env.OLLAMA_BASE_URL || row.ollama_base_url || '',
+    ollamaModel: process.env.OLLAMA_MODEL || row.ollama_model || '',
+    ollamaApiKey: envOllama || openSecret(row.ollama_api_key),
   };
 }
 
@@ -340,6 +397,8 @@ const SECRET_INPUTS: Record<string, SecretField> = {
   whatsappToken: 'whatsapp_token',
   smsApiKey: 'sms_api_key',
   smtpPass: 'smtp_pass',
+  postizApiKey: 'postiz_api_key',
+  ollamaApiKey: 'ollama_api_key',
 };
 
 const PLAIN_EXTRAS: Record<string, string> = {
@@ -351,6 +410,9 @@ const PLAIN_EXTRAS: Record<string, string> = {
   smtpUser: 'smtp_user',
   smtpFromEmail: 'smtp_from_email',
   smtpFromName: 'smtp_from_name',
+  postizBaseUrl: 'postiz_base_url',
+  ollamaBaseUrl: 'ollama_base_url',
+  ollamaModel: 'ollama_model',
 };
 
 export async function updateSettings(input: Record<string, unknown>): Promise<AdminSettings> {
