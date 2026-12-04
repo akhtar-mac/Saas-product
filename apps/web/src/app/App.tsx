@@ -55,10 +55,17 @@ const CrmUserManagementPage = lazy(() => import('@/features/crm/crm-user-managem
 const CrmUsersAccessPage = lazy(() => import('@/features/crm/access/users-access-page'));
 const CrmActivityLogsPage = lazy(() => import('@/features/crm/access/activity-logs-page'));
 const MyProfilePage = lazy(() => import('@/features/crm/hrms/my-profile-page'));
+const EmployeeShell = lazy(() => import('@/features/crm/hrms/employee-shell'));
+const EmployeeHomePage = lazy(() => import('@/features/crm/hrms/employee-home-page'));
+const EmployeeAttendancePage = lazy(() => import('@/features/crm/hrms/employee-attendance-page'));
+const EmployeeHistoryPage = lazy(() => import('@/features/crm/hrms/employee-history-page'));
+const EmployeeDocumentsPage = lazy(() => import('@/features/crm/hrms/employee-documents-page'));
 const HrAttendancePage = lazy(() => import('@/features/crm/hrms/hr-attendance-page'));
 const HrLeavesPage = lazy(() => import('@/features/crm/hrms/hr-leaves-page'));
 const HrHolidaysPage = lazy(() => import('@/features/crm/hrms/hr-holidays-page'));
 const HrEmployeesPage = lazy(() => import('@/features/crm/hrms/hr-employees-page'));
+const HrShiftsPage = lazy(() => import('@/features/crm/hrms/hr-shifts-page'));
+const HrDocumentsPage = lazy(() => import('@/features/crm/hrms/hr-documents-page'));
 const CrmRecycleBinPage = lazy(() => import('@/features/crm/access/recycle-bin-page'));
 const CrmWonFormPage = lazy(() => import('@/features/crm/crm-won-form-page'));
 const CrmCallAnalyticsPage = lazy(() => import('@/features/crm/crm-call-analytics-page'));
@@ -75,6 +82,10 @@ const CrmCustomerDetailsPage = lazy(() => import('@/features/crm/crm-customer-de
 const CrmChatPage = lazy(() => import('@/features/crm/pages/crm-chat-page'));
 const HrDashboard = lazy(() => import('@/features/crm/dashboards/hr-dashboard'));
 const MarketingDashboard = lazy(() => import('@/features/crm/dashboards/marketing-dashboard'));
+const MarketingAutomationPage = lazy(
+  () => import('@/features/crm/marketing-automation/marketing-automation-page')
+);
+const CrmSettingsPage = lazy(() => import('@/features/crm/crm-settings-page'));
 const ItCommandDashboard = lazy(() => import('@/features/crm/dashboards/it-command-dashboard'));
 const FranchiseDashboard = lazy(() => import('@/features/crm/dashboards/franchise-dashboard'));
 const SubBrandsDashboard = lazy(() => import('@/features/crm/dashboards/sub-brands-dashboard'));
@@ -193,8 +204,14 @@ export default function App() {
           {/* Call Analytics — Sales team + Admin */}
           <Route path="call-analytics" element={<CrmCallAnalyticsPage />} />
 
-          {/* My Profile (every staff member) and the HR desk (HR options) */}
-          <Route path="profile" element={<MyProfilePage />} />
+          {/* Employee HRMS (bottom tabs on a phone) and the HR desk */}
+          <Route element={<EmployeeShell />}>
+            <Route path="me" element={<EmployeeHomePage />} />
+            <Route path="me/attendance" element={<EmployeeAttendancePage />} />
+            <Route path="me/history" element={<EmployeeHistoryPage />} />
+            <Route path="me/documents" element={<EmployeeDocumentsPage />} />
+            <Route path="profile" element={<MyProfilePage />} />
+          </Route>
           <Route
             path="hr/attendance"
             element={
@@ -222,6 +239,28 @@ export default function App() {
                 requiredPermission="hr:holidays_manage"
               >
                 <HrHolidaysPage />
+              </CrmProtectedRoute>
+            }
+          />
+          <Route
+            path="hr/shifts"
+            element={
+              <CrmProtectedRoute
+                allowedRoleIds={[1, 2, 14]}
+                requiredPermission="hr:employees_manage"
+              >
+                <HrShiftsPage />
+              </CrmProtectedRoute>
+            }
+          />
+          <Route
+            path="hr/documents"
+            element={
+              <CrmProtectedRoute
+                allowedRoleIds={[1, 2, 14]}
+                requiredPermission="hr:employees_manage"
+              >
+                <HrDocumentsPage />
               </CrmProtectedRoute>
             }
           />
@@ -335,6 +374,8 @@ export default function App() {
           {/* Department Hubs: HR Desk, Marketing Suite & IT Command Center */}
           <Route path="hr" element={<HrDashboard />} />
           <Route path="marketing" element={<MarketingDashboard />} />
+          <Route path="marketing-automation" element={<MarketingAutomationPage />} />
+          <Route path="settings" element={<CrmSettingsPage />} />
           <Route path="it-command" element={<ItCommandDashboard />} />
           <Route path="it" element={<Navigate to="/crm/it-command" replace />} />
 

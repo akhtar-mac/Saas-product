@@ -3,12 +3,17 @@ import {
   DEFAULT_LATE_GRACE_MINUTES,
   countLeaveDays,
   ddmmyyyy,
+  documentRecord,
+  earlyLeaveMinutes,
+  geofenceDecision,
   holidaySchema,
   hrProfileSchema,
   isValidShiftStart,
   lateMinutes,
   leaveApplySchema,
+  leaveBalanceCheck,
   markSchema,
+  maskDocumentNumber,
   monthRange,
   parseWeeklyOffs,
   resolveStatus,
@@ -16,7 +21,9 @@ import {
   shiftStartOptions,
   summarize,
   time12,
+  todayBucket,
   todayIST,
+  workedMinutes,
 } from './hrms-core';
 import { safePhotoName, sniffImage } from './staff-photos';
 
@@ -202,6 +209,132 @@ describe('input validation', () => {
       true
     );
     expect(hrProfileSchema.safeParse({ employee_code: 'DV 01' }).success).toBe(false);
+  });
+});
+
+describe('early leave and hours', () => {
+  it('treats grace as a cut-off, then counts back to the shift end', () => {
+    expect(earlyLeaveMinutes('18:30', '18:30', 30)).toBe(0);
+    expect(earlyLeaveMinutes('18:30', '18:00', 30)).toBe(0);
+    expect(earlyLeaveMinutes('18:30', '17:59', 30)).toBe(31);
+    expect(earlyLeaveMinutes('18:30', '18:45', 30)).toBe(0);
+  });
+  it('handles an overnight shift', () => {
+    expect(earlyLeaveMinutes('06:00', '05:50', 15, '22:00')).toBe(0);
+    expect(earlyLeaveMinutes('06:00', '05:40', 15, '22:00')).toBe(20);
+    expect(earlyLeaveMinutes('06:00', '23:00', 15, '22:00')).toBe(420);
+  });
+  it('cannot tell without an end or a check-out', () => {
+    expect(earlyLeaveMinutes(null, '17:00', 15)).toBeNull();
+    expect(earlyLeaveMinutes('18:30', null, 15)).toBeNull();
+  });
+  it('counts worked minutes, including overnight', () => {
+    expect(workedMinutes('09:30', '18:30')).toBe(540);
+    expect(workedMinutes('22:00', '06:00')).toBe(480);
+    expect(workedMinutes('09:30', null)).toBeNull();
+  });
+});
+
+describe('geofence', () => {
+  const pune = { lat: 18.5204, lng: 73.8567, radiusMeters: 150 };
+  it('allows a punch on the branch pin', () => {
+    const r = geofenceDecision({ lat: 18.5204, lng: 73.8567, branch: pune, mode: 'block' });
+    expect(r.inside).toBe(true);
+    expect(r.outcome).toBe('allow');
+    expect(r.distanceMeters).toBe(0);
+  });
+  it('blocks or flags a punch outside the radius', () => {
+    const far = { lat: 18.5294, lng: 73.8567, branch: pune, mode: 'block' as const };
+    const blocked = geofenceDecision(far);
+    expect(blocked.inside).toBe(false);
+    expect(blocked.outcome).toBe('block');
+    expect(blocked.distanceMeters).toBeGreaterThan(150);
+    expect(geofenceDecision({ ...far, mode: 'flag' }).outcome).toBe('flag');
+  });
+  it('skips the fence when it is off or the branch has no pin', () => {
+    expect(geofenceDecision({ lat: 0, lng: 0, branch: pune, mode: 'off' })).toEqual({
+      inside: null,
+      distanceMeters: null,
+      outcome: 'allow',
+    });
+    expect(geofenceDecision({ lat: 18.52, lng: 73.85, branch: null, mode: 'block' }).outcome).toBe(
+      'allow'
+    );
+  });
+});
+
+describe('leave balance', () => {
+  it('blocks a request that would exceed the remaining balance', () => {
+    const over = leaveBalanceCheck({ allocated: 12, used: 10, pending: 1, requested: 2 });
+    expect(over.ok).toBe(false);
+    expect(over.remaining).toBe(1);
+    expect(over.error).toMatch(/only 1 day/);
+  });
+  it('allows a request that fits, including a half day on the last half day', () => {
+    expect(leaveBalanceCheck({ allocated: 12, used: 10, pending: 0, requested: 2 })).toEqual({
+      ok: true,
+      remaining: 0,
+    });
+    expect(leaveBalanceCheck({ allocated: 8, used: 7.5, pending: 0, requested: 0.5 })).toEqual({
+      ok: true,
+      remaining: 0,
+    });
+  });
+  it('does not cap types with no quota', () => {
+    expect(leaveBalanceCheck({ allocated: null, used: 40, pending: 3, requested: 5 })).toEqual({
+      ok: true,
+      remaining: null,
+    });
+  });
+  it('rejects a zero-day request', () => {
+    expect(leaveBalanceCheck({ allocated: 12, used: 0, pending: 0, requested: 0 }).ok).toBe(false);
+  });
+});
+
+describe('document masking', () => {
+  it('masks an Aadhaar-style number as XXXX-XXXX-1234', () => {
+    expect(maskDocumentNumber('1234 1234 1234')).toBe('XXXX-XXXX-1234');
+    expect(maskDocumentNumber('123412341234')).not.toContain('12341234');
+  });
+  it('masks a PAN and never returns the full value', () => {
+    expect(maskDocumentNumber('ABCDE1234F')).toBe('XXXXXX234F');
+    expect(maskDocumentNumber('ab cde 1234 f')).not.toContain('ABCDE');
+  });
+  it('stores a hash and a mask, not the number', () => {
+    const raw = '999900001234';
+    const rec = documentRecord(raw, 'pepper');
+    expect(rec.masked).toBe('XXXX-XXXX-1234');
+    expect(rec.last4).toBe('1234');
+    expect(rec.hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(Object.values(rec).join(' ')).not.toContain(raw);
+    expect(documentRecord(raw, 'pepper').hash).toBe(rec.hash);
+    expect(documentRecord(raw, 'other-pepper').hash).not.toBe(rec.hash);
+  });
+});
+
+describe('today board buckets', () => {
+  it('separates in, out, late and leave', () => {
+    expect(
+      todayBucket({ status: 'present', checkIn: '09:30', checkOut: null, lateMinutes: 0 })
+    ).toBe('in');
+    expect(todayBucket({ status: 'late', checkIn: '10:10', checkOut: null, lateMinutes: 40 })).toBe(
+      'late'
+    );
+    expect(
+      todayBucket({ status: 'present', checkIn: '09:30', checkOut: '18:30', lateMinutes: 0 })
+    ).toBe('out');
+    expect(todayBucket({ status: 'leave', checkIn: null, checkOut: null, lateMinutes: null })).toBe(
+      'leave'
+    );
+    expect(
+      todayBucket({
+        status: null,
+        checkIn: null,
+        checkOut: null,
+        lateMinutes: null,
+        suggested: 'holiday',
+      })
+    ).toBe('holiday');
   });
 });
 

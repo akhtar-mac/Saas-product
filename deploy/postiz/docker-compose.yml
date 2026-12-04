@@ -1,0 +1,63 @@
+# Placeholder compose for a self-hosted Postiz box on the client VPS.
+# Replace every CHANGE_ME value before `docker compose up`.
+# Postiz also expects Temporal. Copy the current dynamicconfig and temporal
+# services from https://github.com/gitroomhq/postiz-docker-compose before relying on this file.
+# Public API used by this CRM: http://<host>:4007/api/public/v1
+
+services:
+  postiz:
+    image: ghcr.io/gitroomhq/postiz-app:latest
+    restart: unless-stopped
+    environment:
+      MAIN_URL: http://localhost:4007
+      FRONTEND_URL: http://localhost:4007
+      NEXT_PUBLIC_BACKEND_URL: http://localhost:4007/api
+      BACKEND_INTERNAL_URL: http://localhost:3000
+      JWT_SECRET: CHANGE_ME_long_random_string
+      DATABASE_URL: postgresql://postiz-user:CHANGE_ME_db_password@postiz-postgres:5432/postiz-db-local
+      REDIS_URL: redis://postiz-redis:6379
+      TEMPORAL_ADDRESS: temporal:7233
+      IS_GENERAL: "true"
+      DISABLE_REGISTRATION: "true"
+      STORAGE_PROVIDER: local
+      UPLOAD_DIRECTORY: /uploads
+    ports:
+      - "4007:5000"
+    depends_on:
+      postiz-postgres:
+        condition: service_healthy
+      postiz-redis:
+        condition: service_healthy
+    volumes:
+      - postiz-uploads:/uploads
+
+  postiz-postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postiz-user
+      POSTGRES_PASSWORD: CHANGE_ME_db_password
+      POSTGRES_DB: postiz-db-local
+    volumes:
+      - postiz-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postiz-user -d postiz-db-local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  postiz-redis:
+    image: redis:7.2
+    restart: unless-stopped
+    volumes:
+      - postiz-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postiz-uploads:
+  postiz-postgres:
+  postiz-redis:
