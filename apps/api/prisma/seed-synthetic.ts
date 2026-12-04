@@ -386,39 +386,40 @@ async function main() {
     }
   });
 
+  // Staff login uses the legacy users row when that email also exists.
+  // HR rows have to use the same principal, or My HR cannot see them.
   await step('HRMS attendance, leave, holiday', async () => {
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_attendance_records WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_attendance_records WHERE user_id BETWEEN 8801 AND 8805`
     );
-    await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_leave_requests WHERE user_source = 'staff_users' AND user_id = 8803`
-    );
+    await prisma.$executeRawUnsafe(`DELETE FROM hr_leave_requests WHERE user_id = 8803`);
     await prisma.$executeRawUnsafe(
       `DELETE FROM hr_holidays WHERE title = 'Synthetic foundation day'`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM staff_profiles WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM staff_profiles WHERE user_id BETWEEN 8801 AND 8805`
     );
     for (const person of STAFF) {
       await prisma.$executeRawUnsafe(
         `INSERT INTO staff_profiles
           (user_source, user_id, employee_code, designation, department, employment_type, shift_start, shift_end, joining_date)
-         VALUES ('staff_users', ?, ?, ?, 'Demo', 'full_time', '09:30:00', '18:30:00', '2024-04-01')`,
+         VALUES ('users', ?, ?, ?, 'Demo', 'full_time', '09:30:00', '18:30:00', '2024-04-01')`,
         person.id,
         `NS-${person.id}`,
         person.title
       );
+      if (person.id === 8803) continue;
       await prisma.$executeRawUnsafe(
         `INSERT INTO hr_attendance_records
           (user_source, user_id, attendance_date, status, check_in_time, check_out_time, source, marked_by_name)
-         VALUES ('staff_users', ?, CURDATE(), 'present', '09:36:00', '18:05:00', 'hr_manual', 'Farhan Qureshi')`,
+         VALUES ('users', ?, CURDATE(), 'present', '09:36:00', '18:05:00', 'hr_manual', 'Farhan Qureshi')`,
         person.id
       );
     }
     await prisma.$executeRawUnsafe(
       `INSERT INTO hr_leave_requests
         (user_source, user_id, user_name, leave_type, from_date, to_date, total_days, reason, status)
-       VALUES ('staff_users', 8803, 'Meera Iyer', 'CL', DATE_ADD(CURDATE(), INTERVAL 7 DAY), DATE_ADD(CURDATE(), INTERVAL 7 DAY), 1.0, '[synthetic] family function', 'pending')`
+       VALUES ('users', 8803, 'Meera Iyer', 'CL', DATE_ADD(CURDATE(), INTERVAL 7 DAY), DATE_ADD(CURDATE(), INTERVAL 7 DAY), 1.0, '[synthetic] family function', 'pending')`
     );
     await prisma.$executeRawUnsafe(
       `INSERT INTO hr_holidays (holiday_date, title, holiday_type, description, is_active)
@@ -450,22 +451,22 @@ async function main() {
     const holidayDay = pastWeekday(10);
 
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_punch_events WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_punch_events WHERE user_id BETWEEN 8801 AND 8805`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_notifications WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_notifications WHERE user_id BETWEEN 8801 AND 8805`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_employee_documents WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_employee_documents WHERE user_id BETWEEN 8801 AND 8805`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_leave_balances WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_leave_balances WHERE user_id BETWEEN 8801 AND 8805`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_shift_assignments WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_shift_assignments WHERE user_id BETWEEN 8801 AND 8805`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_branch_assignments WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_branch_assignments WHERE user_id BETWEEN 8801 AND 8805`
     );
     await prisma.$executeRawUnsafe(
       `DELETE FROM hr_shifts WHERE name IN ('General day', 'Early desk', 'Flex afternoon')`
@@ -475,7 +476,7 @@ async function main() {
     );
     await prisma.$executeRawUnsafe(`DELETE FROM hr_holidays WHERE title = 'Synthetic staff day'`);
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_attendance_records WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805 AND attendance_date < CURDATE()`
+      `DELETE FROM hr_attendance_records WHERE user_id BETWEEN 8801 AND 8805 AND attendance_date < CURDATE()`
     );
 
     await prisma.$executeRawUnsafe(
@@ -506,27 +507,27 @@ async function main() {
     ];
     for (const [userId, branch, shift] of assignments) {
       await prisma.$executeRawUnsafe(
-        `INSERT INTO hr_branch_assignments (user_source, user_id, branch_id) VALUES ('staff_users', ?, ?)`,
+        `INSERT INTO hr_branch_assignments (user_source, user_id, branch_id) VALUES ('users', ?, ?)`,
         userId,
         branchId(branch)
       );
       await prisma.$executeRawUnsafe(
-        `INSERT INTO hr_shift_assignments (user_source, user_id, shift_id) VALUES ('staff_users', ?, ?)`,
+        `INSERT INTO hr_shift_assignments (user_source, user_id, shift_id) VALUES ('users', ?, ?)`,
         userId,
         shiftId(shift)
       );
     }
     await prisma.$executeRawUnsafe(
       `UPDATE staff_profiles SET shift_start = '08:30:00', shift_end = '17:30:00', late_grace_minutes = 15, shift_locked = 1
-        WHERE user_source = 'staff_users' AND user_id = 8804`
+        WHERE user_id = 8804`
     );
     await prisma.$executeRawUnsafe(
       `UPDATE staff_profiles SET shift_start = '10:00:00', shift_end = '19:00:00', late_grace_minutes = 30, shift_locked = 1
-        WHERE user_source = 'staff_users' AND user_id = 8802`
+        WHERE user_id = 8802`
     );
     await prisma.$executeRawUnsafe(
       `UPDATE hr_attendance_records SET check_out_time = NULL, status = 'present', late_minutes = 0
-        WHERE user_source = 'staff_users' AND user_id = 8805 AND attendance_date = CURDATE()`
+        WHERE user_id = 8805 AND attendance_date = CURDATE()`
     );
 
     const monthStart = istToday.slice(0, 8) + '01';
@@ -576,7 +577,7 @@ async function main() {
         await prisma.$executeRawUnsafe(
           `INSERT INTO hr_attendance_records
              (user_source, user_id, attendance_date, status, leave_type, check_in_time, check_out_time, late_minutes, source, marked_by_name)
-           VALUES ('staff_users', ?, ?, ?, ?, ?, ?, ?, 'system', 'Farhan Qureshi')`,
+           VALUES ('users', ?, ?, ?, ?, ?, ?, ?, 'system', 'Farhan Qureshi')`,
           person.id,
           d,
           status,
@@ -596,7 +597,7 @@ async function main() {
     await prisma.$executeRawUnsafe(
       `INSERT INTO hr_leave_requests
          (user_source, user_id, user_name, leave_type, from_date, to_date, total_days, reason, status, reviewed_by_name)
-       VALUES ('staff_users', 8803, 'Meera Iyer', 'CL', ?, ?, 1.0, '[synthetic] approved casual day', 'approved', 'Farhan Qureshi')`,
+       VALUES ('users', 8803, 'Meera Iyer', 'CL', ?, ?, 1.0, '[synthetic] approved casual day', 'approved', 'Farhan Qureshi')`,
       leaveDay,
       leaveDay
     );
@@ -604,9 +605,9 @@ async function main() {
     for (const person of STAFF) {
       await prisma.$executeRawUnsafe(
         `INSERT INTO hr_leave_balances (user_source, user_id, leave_type, year, allocated, used_days)
-         VALUES ('staff_users', ?, 'CL', ?, 12, ?),
-                ('staff_users', ?, 'SL', ?, 8, 0),
-                ('staff_users', ?, 'EL', ?, 15, 0)`,
+         VALUES ('users', ?, 'CL', ?, 12, ?),
+                ('users', ?, 'SL', ?, 8, 0),
+                ('users', ?, 'EL', ?, 15, 0)`,
         person.id,
         year,
         person.id === 8803 ? 1 : 0,
@@ -632,9 +633,9 @@ async function main() {
     await prisma.$executeRawUnsafe(
       `INSERT INTO hr_employee_documents
          (user_source, user_id, doc_type, label, masked_number, number_last4, number_hash, status, reviewed_by_name)
-       VALUES ('staff_users', 8803, 'aadhaar', 'Aadhaar', ?, ?, ?, 'VERIFIED', 'Farhan Qureshi'),
-              ('staff_users', 8803, 'pan', 'PAN', ?, ?, ?, 'PENDING', NULL),
-              ('staff_users', 8804, 'offer_letter', 'Offer letter', ?, ?, ?, 'VERIFIED', 'Asha Kulkarni')`,
+       VALUES ('users', 8803, 'aadhaar', 'Aadhaar', ?, ?, ?, 'VERIFIED', 'Farhan Qureshi'),
+              ('users', 8803, 'pan', 'PAN', ?, ?, ?, 'PENDING', NULL),
+              ('users', 8804, 'offer_letter', 'Offer letter', ?, ?, ?, 'VERIFIED', 'Asha Kulkarni')`,
       aadhaar.masked,
       aadhaar.last4,
       aadhaar.hash,
@@ -647,17 +648,13 @@ async function main() {
     );
     await prisma.$executeRawUnsafe(
       `INSERT INTO hr_notifications (user_source, user_id, kind, title, body, ref_key)
-       VALUES ('staff_users', 8803, 'document_review', 'Document waiting', 'Your PAN is still pending verification.', 'seed-pan-8803'),
-              ('staff_users', 8805, 'missed_punch', 'Open session', 'You are punched in. Remember to punch out.', 'seed-open-8805')`
+       VALUES ('users', 8803, 'document_review', 'Document waiting', 'Your PAN is still pending verification.', 'seed-pan-8803'),
+              ('users', 8805, 'missed_punch', 'Open session', 'You are punched in. Remember to punch out.', 'seed-open-8805')`
     );
     await prisma.$executeRawUnsafe(
       `INSERT INTO hr_punch_events
          (user_source, user_id, punch_date, action, latitude, longitude, address, address_source, geofence_status, distance_meters, branch_id, late_minutes, created_at)
-       VALUES ('staff_users', 8805, CURDATE(), 'in', 18.5204300, 73.8567400, '12 Demo Lane, Pune', 'coordinates', 'inside', 0, ?, 0, UTC_TIMESTAMP(3)),
-              ('staff_users', 8803, CURDATE(), 'in', 18.5205000, 73.8568000, '12 Demo Lane, Pune', 'coordinates', 'inside', 12, ?, 6, UTC_TIMESTAMP(3)),
-              ('staff_users', 8803, CURDATE(), 'out', 18.5204800, 73.8567000, '12 Demo Lane, Pune', 'coordinates', 'inside', 8, ?, NULL, UTC_TIMESTAMP(3))`,
-      branchId('Pune Demo Office'),
-      branchId('Pune Demo Office'),
+       VALUES ('users', 8805, CURDATE(), 'in', 18.5204300, 73.8567400, '12 Demo Lane, Pune', 'coordinates', 'inside', 0, ?, 0, UTC_TIMESTAMP(3))`,
       branchId('Pune Demo Office')
     );
   });
@@ -694,7 +691,7 @@ async function main() {
     await prisma.$executeRawUnsafe(
       `INSERT INTO recycle_bin_items
         (entity_type, entity_id, title, subtitle, mode, payload_snapshot, deleted_by, deleted_by_name, deleted_by_source, delete_reason, status)
-       VALUES ('lead', '880099', 'Synthetic discarded lead', '9000001999', 'archive', '{"name":"Discarded Demo"}', 8801, 'Asha Kulkarni', 'staff_users', '[synthetic] duplicate', 'in_bin')`
+       VALUES ('lead', '880099', 'Synthetic discarded lead', '9000001999', 'archive', '{"name":"Discarded Demo"}', 8801, 'Asha Kulkarni', 'users', '[synthetic] duplicate', 'in_bin')`
     );
   });
 
