@@ -52,7 +52,9 @@ import { BrandMark, useBrand } from '@/lib/branding';
 
 function CrmLayoutContent() {
   const brand = useBrand();
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(
+    () => typeof window === 'undefined' || window.innerWidth >= 768
+  );
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     extraAccess: true,
     sales: true,
