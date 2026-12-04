@@ -31,7 +31,7 @@ const STAFF = [
     name: 'Nitin Rao',
     email: 'ops.manager@demo.crm.local',
     role: 3,
-    userType: 3,
+    userType: 4,
     title: 'Operations manager',
   },
   {
@@ -55,7 +55,7 @@ const STAFF = [
     name: 'Leela Menon',
     email: 'marketing.lead@demo.crm.local',
     role: 5,
-    userType: 5,
+    userType: 11,
     title: 'Marketing lead',
   },
 ];
@@ -182,6 +182,12 @@ async function main() {
         hash
       );
     }
+    // HR Manager has no legacy user_type, so the role is stored here.
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO rbac_user_access (user_source, user_id, role_id, updated_by)
+       VALUES ('users', 8804, 14, 8801)
+       ON DUPLICATE KEY UPDATE role_id = 14, updated_by = 8801`
+    );
   });
 
   await step('categories and services', async () => {

@@ -29,7 +29,7 @@ const leadTrendData = [
 ];
 
 const revenuePieData = [
-  { name: 'ETaxwala Main CRM', value: 11750, color: '#003A66' },
+  { name: 'Primary book', value: 11750, color: '#003A66' },
   { name: 'Udyami Kisan Hub', value: 3630, color: '#059669' },
   { name: 'Sahakar Samriddhi', value: 1901, color: '#D97706' },
 ];

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { useBrand } from '@/lib/branding';
 import { Link } from 'react-router-dom';
 import {
   Users,
@@ -235,6 +236,7 @@ const AUDIT_LOGS = [
 ];
 
 export default function SuperAdminDashboard() {
+  const brand = useBrand();
   const [stats, setStats] = useState<DashStats | null>(null);
 
   useEffect(() => {
@@ -281,8 +283,7 @@ export default function SuperAdminDashboard() {
               </span>
             </div>
             <p className="text-white/55 text-xs max-w-xl">
-              Real-time unified intelligence across ETaxwala CRM · Udyami Kisan · Sahakar Samriddhi
-              · Flutter Mobile App · 66 DB Tables
+              {brand.companyName} · live workspace summary
             </p>
           </div>
 
@@ -436,7 +437,7 @@ export default function SuperAdminDashboard() {
           <div className="space-y-4 text-xs">
             {[
               {
-                label: 'ETaxwala Main CRM',
+                label: 'Primary book',
                 pct: 68,
                 count: '11,750',
                 color: '#003A66',

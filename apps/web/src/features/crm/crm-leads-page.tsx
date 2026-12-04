@@ -604,7 +604,7 @@ export default function CrmLeadsPage() {
             state: l.state || 'Maharashtra',
             city: l.city || 'Pune',
             service: l.service || 'Business Registration',
-            addedBy: l.addedBy || l.source || 'ETaxwala',
+            addedBy: l.addedBy || l.source || 'Workspace',
             isAssign: Boolean(l.isAssign),
             leadScore:
               l.leadScore ||
@@ -614,7 +614,7 @@ export default function CrmLeadsPage() {
               : l.quoted_price
                 ? `₹${Number(l.quoted_price).toLocaleString()}`
                 : 'N/A',
-            leadSource: l.source || 'ETaxwala',
+            leadSource: l.source || 'Direct',
             fDate: l.followupDate || 'No Date',
             assignTo: l.assignTo || 'Not Assigned',
             assignDate: l.assignDate || l.date?.split('T')[0] || '',
@@ -1836,7 +1836,7 @@ export default function CrmLeadsPage() {
                         ? 'Udyami Kisan'
                         : item.leadSource?.toLowerCase().includes('sahakar')
                           ? 'Sahakar'
-                          : 'ETaxwala'}
+                          : item.leadSource || 'Direct'}
                     </span>
                   </td>
 

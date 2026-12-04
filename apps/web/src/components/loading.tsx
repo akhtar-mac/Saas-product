@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
+import { useBrand } from '@/lib/branding';
 
 export interface PageLoaderProps {
   message?: string;
@@ -17,6 +18,7 @@ export const PageLoader: React.FC<PageLoaderProps> = ({
   onComplete,
   fullScreen = true,
 }) => {
+  const brand = useBrand();
   const [progress, setProgress] = useState(15);
 
   useEffect(() => {
@@ -48,7 +50,10 @@ export const PageLoader: React.FC<PageLoaderProps> = ({
 
       {/* ── Ambient Soft Color Orbs ── */}
       <div className="absolute top-1/4 -left-20 w-96 h-96 bg-[#0084D1]/10 rounded-full blur-[100px] pointer-events-none animate-pulse" />
-      <div className="absolute bottom-1/4 -right-20 w-96 h-96 bg-[#7C3AED]/10 rounded-full blur-[100px] pointer-events-none animate-pulse" style={{ animationDelay: '1s' }} />
+      <div
+        className="absolute bottom-1/4 -right-20 w-96 h-96 bg-[#7C3AED]/10 rounded-full blur-[100px] pointer-events-none animate-pulse"
+        style={{ animationDelay: '1s' }}
+      />
       <div className="absolute -bottom-10 left-1/3 w-80 h-80 bg-[#E11D48]/8 rounded-full blur-[90px] pointer-events-none" />
 
       {/* ── Subtle Technical Hairline Grid ── */}
@@ -64,16 +69,15 @@ export const PageLoader: React.FC<PageLoaderProps> = ({
 
       {/* ── Main Central Console ── */}
       <div className="relative z-10 flex flex-col items-center max-w-sm w-full px-6 text-center">
-        
         {/* Brand Emblem with Orbital Rings */}
         <div className="relative w-36 h-36 mb-6 flex items-center justify-center">
-          
           {/* Outer Multi-color Rotating Ring */}
           <div
             className="absolute inset-0 rounded-full border-[3.5px] border-transparent animate-spin"
             style={{
               background: 'conic-gradient(from 0deg, #0084D1, #7C3AED, #E11D48, #F97316, #0084D1)',
-              WebkitMask: 'radial-gradient(farthest-side, transparent calc(100% - 3.5px), #fff calc(100% - 3px))',
+              WebkitMask:
+                'radial-gradient(farthest-side, transparent calc(100% - 3.5px), #fff calc(100% - 3px))',
               mask: 'radial-gradient(farthest-side, transparent calc(100% - 3.5px), #fff calc(100% - 3px))',
               animationDuration: '3.5s',
             }}
@@ -89,34 +93,28 @@ export const PageLoader: React.FC<PageLoaderProps> = ({
           />
 
           {/* Glowing Satellite Beacons */}
-          <div
-            className="absolute -top-1.5 left-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-[#0084D1] shadow-[0_0_14px_#0084D1]"
-          />
-          <div
-            className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-3 h-3 rounded-full bg-[#E11D48] shadow-[0_0_12px_#E11D48]"
-          />
+          <div className="absolute -top-1.5 left-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-[#0084D1] shadow-[0_0_14px_#0084D1]" />
+          <div className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-3 h-3 rounded-full bg-[#E11D48] shadow-[0_0_12px_#E11D48]" />
 
           {/* Inner Frosted Shield with Official Logo */}
           <div className="relative w-24 h-24 rounded-full bg-white/95 backdrop-blur-md border border-[#EAE6DD] shadow-xl flex items-center justify-center p-3.5">
-            <img
-              src="/logo_black.png"
-              alt="ETaxwala Business Solution Pvt Ltd"
-              className="w-full h-auto object-contain drop-shadow-xs"
-            />
+            <span className="text-lg font-bold text-[#1E3A8A]">
+              {brand.companyName
+                .split(/\s+/)
+                .slice(0, 2)
+                .map((part) => part[0] || '')
+                .join('')
+                .toUpperCase() || 'CRM'}
+            </span>
           </div>
         </div>
 
         {/* Company Legal Name */}
         <div className="space-y-1 mb-6">
           <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
-            ETaxwala{' '}
-            <span className="bg-gradient-to-r from-[#0084D1] via-[#7C3AED] to-[#E11D48] bg-clip-text text-transparent">
-              Business Solution
-            </span>
+            {brand.companyName}
           </h2>
-          <p className="text-xs font-semibold text-slate-500">
-            Pvt Ltd
-          </p>
+          <p className="text-xs font-semibold text-slate-500">{brand.tagline}</p>
         </div>
 
         {/* Normal Clean Loading Indicator */}
@@ -127,9 +125,7 @@ export const PageLoader: React.FC<PageLoaderProps> = ({
               <span>{message}</span>
             </span>
             {showProgress && (
-              <span className="font-mono font-bold text-xs text-[#7C3AED]">
-                {progress}%
-              </span>
+              <span className="font-mono font-bold text-xs text-[#7C3AED]">{progress}%</span>
             )}
           </div>
 
@@ -147,11 +143,7 @@ export const PageLoader: React.FC<PageLoaderProps> = ({
             </div>
           )}
 
-          {subMessage && (
-            <p className="text-[11px] text-slate-400 font-medium">
-              {subMessage}
-            </p>
-          )}
+          {subMessage && <p className="text-[11px] text-slate-400 font-medium">{subMessage}</p>}
 
           {/* Clean Subtle Activity Dots */}
           <div className="flex items-center justify-center gap-1 pt-3">
@@ -168,7 +160,6 @@ export const PageLoader: React.FC<PageLoaderProps> = ({
             ))}
           </div>
         </div>
-
       </div>
     </div>
   );
@@ -191,7 +182,10 @@ export const SectionLoader: React.FC<{ rows?: number }> = ({ rows = 3 }) => (
 export const CardGridSkeleton: React.FC<{ count?: number }> = ({ count = 6 }) => (
   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
     {Array.from({ length: count }).map((_, i) => (
-      <div key={i} className="bg-white dark:bg-slate-900 rounded-xl border border-[#EAE6DD] p-5 animate-pulse shadow-sm">
+      <div
+        key={i}
+        className="bg-white dark:bg-slate-900 rounded-xl border border-[#EAE6DD] p-5 animate-pulse shadow-sm"
+      >
         <div className="flex items-center gap-3 mb-4">
           <div className="w-10 h-10 bg-gradient-to-br from-[#0084D1]/20 via-[#7C3AED]/20 to-[#E11D48]/20 rounded-lg" />
           <div className="flex-1 space-y-1.5">
@@ -213,7 +207,10 @@ export const CardGridSkeleton: React.FC<{ count?: number }> = ({ count = 6 }) =>
 export const StatsSkeleton: React.FC<{ count?: number }> = ({ count = 4 }) => (
   <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
     {Array.from({ length: count }).map((_, i) => (
-      <div key={i} className="bg-white dark:bg-slate-900 rounded-xl border border-[#EAE6DD] p-5 animate-pulse shadow-sm">
+      <div
+        key={i}
+        className="bg-white dark:bg-slate-900 rounded-xl border border-[#EAE6DD] p-5 animate-pulse shadow-sm"
+      >
         <div className="h-8 w-8 bg-gradient-to-br from-[#0084D1]/20 via-[#7C3AED]/20 to-[#E11D48]/20 rounded-lg mb-3" />
         <div className="h-7 bg-gradient-to-r from-[#EAE6DD] via-[#F5F3EC] to-[#EAE6DD] rounded w-2/3 mb-2" />
         <div className="h-3 bg-gradient-to-r from-[#EAE6DD] via-[#F5F3EC] to-[#EAE6DD] rounded w-1/2" />
@@ -264,7 +261,10 @@ export const DashboardSkeleton: React.FC = () => (
     <div className="h-32 bg-gradient-to-r from-brand-navy via-[#00487C] to-brand-navy-dark rounded-2xl animate-pulse" />
     <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
       {Array.from({ length: 4 }).map((_, i) => (
-        <div key={i} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 p-5 animate-pulse">
+        <div
+          key={i}
+          className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 p-5 animate-pulse"
+        >
           <div className="flex items-center justify-between mb-3">
             <div className="w-8 h-8 rounded-lg bg-slate-200 dark:bg-slate-700" />
             <div className="w-10 h-6 bg-slate-200 dark:bg-slate-700 rounded" />
