@@ -12,6 +12,7 @@
  */
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
+import { documentRecord } from '../src/hrms/hrms-core.js';
 
 const prisma = new PrismaClient();
 const PASSWORD = 'Demo@12345';
@@ -422,6 +423,242 @@ async function main() {
     await prisma.$executeRawUnsafe(
       `INSERT INTO hr_holidays (holiday_date, title, holiday_type, description, is_active)
        VALUES ('2026-12-25', 'Synthetic foundation day', 'company', 'Demo holiday. Not a real observance.', 1)`
+    );
+  });
+
+  await step('HRMS shifts, geofence, balances, documents', async () => {
+    const istToday = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
+    const addDays = (iso: string, n: number) => {
+      const d = new Date(iso + 'T00:00:00Z');
+      d.setUTCDate(d.getUTCDate() + n);
+      return d.toISOString().slice(0, 10);
+    };
+    const weekday = (iso: string) => new Date(iso + 'T00:00:00Z').getUTCDay();
+    const pastWeekday = (back: number) => {
+      let d = istToday;
+      let found = 0;
+      while (found < back) {
+        d = addDays(d, -1);
+        if (weekday(d) !== 0) found += 1;
+      }
+      return d;
+    };
+    const lateDay = pastWeekday(3);
+    const absentDay = pastWeekday(5);
+    const leaveDay = pastWeekday(8);
+    const halfDay = pastWeekday(2);
+    const holidayDay = pastWeekday(10);
+
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM hr_punch_events WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+    );
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM hr_notifications WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+    );
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM hr_employee_documents WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+    );
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM hr_leave_balances WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+    );
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM hr_shift_assignments WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+    );
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM hr_branch_assignments WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+    );
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM hr_shifts WHERE name IN ('General day', 'Early desk', 'Flex afternoon')`
+    );
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM hr_branches WHERE name IN ('Pune Demo Office', 'Nashik Demo Desk')`
+    );
+    await prisma.$executeRawUnsafe(`DELETE FROM hr_holidays WHERE title = 'Synthetic staff day'`);
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM hr_attendance_records WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805 AND attendance_date < CURDATE()`
+    );
+
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO hr_branches (name, address, latitude, longitude, radius_meters, geofence_mode)
+       VALUES ('Pune Demo Office', '12 Demo Lane, Pune', 18.5204300, 73.8567400, 200, 'block'),
+              ('Nashik Demo Desk', '4 Demo Road, Nashik', 19.9974500, 73.7898000, 300, 'flag')`
+    );
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO hr_shifts (name, start_time, end_time, grace_minutes)
+       VALUES ('General day', '09:30:00', '18:30:00', 30),
+              ('Early desk', '08:30:00', '17:30:00', 15),
+              ('Flex afternoon', '10:00:00', '19:00:00', 30)`
+    );
+    const branches = await prisma.$queryRawUnsafe<{ id: number; name: string }[]>(
+      `SELECT id, name FROM hr_branches WHERE name IN ('Pune Demo Office', 'Nashik Demo Desk')`
+    );
+    const shifts = await prisma.$queryRawUnsafe<{ id: number; name: string }[]>(
+      `SELECT id, name FROM hr_shifts WHERE name IN ('General day', 'Early desk', 'Flex afternoon')`
+    );
+    const branchId = (name: string) => Number(branches.find((b) => b.name === name)?.id || 0);
+    const shiftId = (name: string) => Number(shifts.find((s) => s.name === name)?.id || 0);
+    const assignments: [number, string, string][] = [
+      [8801, 'Pune Demo Office', 'General day'],
+      [8802, 'Nashik Demo Desk', 'Flex afternoon'],
+      [8803, 'Pune Demo Office', 'General day'],
+      [8804, 'Pune Demo Office', 'Early desk'],
+      [8805, 'Pune Demo Office', 'General day'],
+    ];
+    for (const [userId, branch, shift] of assignments) {
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO hr_branch_assignments (user_source, user_id, branch_id) VALUES ('staff_users', ?, ?)`,
+        userId,
+        branchId(branch)
+      );
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO hr_shift_assignments (user_source, user_id, shift_id) VALUES ('staff_users', ?, ?)`,
+        userId,
+        shiftId(shift)
+      );
+    }
+    await prisma.$executeRawUnsafe(
+      `UPDATE staff_profiles SET shift_start = '08:30:00', shift_end = '17:30:00', late_grace_minutes = 15, shift_locked = 1
+        WHERE user_source = 'staff_users' AND user_id = 8804`
+    );
+    await prisma.$executeRawUnsafe(
+      `UPDATE staff_profiles SET shift_start = '10:00:00', shift_end = '19:00:00', late_grace_minutes = 30, shift_locked = 1
+        WHERE user_source = 'staff_users' AND user_id = 8802`
+    );
+    await prisma.$executeRawUnsafe(
+      `UPDATE hr_attendance_records SET check_out_time = NULL, status = 'present', late_minutes = 0
+        WHERE user_source = 'staff_users' AND user_id = 8805 AND attendance_date = CURDATE()`
+    );
+
+    const monthStart = istToday.slice(0, 8) + '01';
+    for (let d = monthStart; d < istToday; d = addDays(d, 1)) {
+      const wd = weekday(d);
+      for (const person of STAFF) {
+        let status = 'present';
+        let cin: string | null = '09:32:00';
+        let cout: string | null = '18:10:00';
+        let late: number | null = 0;
+        let leaveType: string | null = null;
+        if (d === holidayDay) {
+          status = 'holiday';
+          cin = null;
+          cout = null;
+          late = null;
+        } else if (wd === 0) {
+          status = 'week_off';
+          cin = null;
+          cout = null;
+          late = null;
+        } else if (person.id === 8803 && d === lateDay) {
+          status = 'late';
+          cin = '10:12:00';
+          late = 42;
+        } else if (person.id === 8803 && d === absentDay) {
+          status = 'absent';
+          cin = null;
+          cout = null;
+          late = null;
+        } else if (person.id === 8803 && d === leaveDay) {
+          status = 'leave';
+          cin = null;
+          cout = null;
+          late = null;
+          leaveType = 'CL';
+        } else if (person.id === 8802 && d === halfDay) {
+          status = 'half_day';
+          cout = '13:30:00';
+        } else if (person.id === 8804) {
+          cin = '08:28:00';
+          cout = '17:35:00';
+        } else if (person.id === 8802) {
+          cin = '10:05:00';
+          cout = '19:02:00';
+        }
+        await prisma.$executeRawUnsafe(
+          `INSERT INTO hr_attendance_records
+             (user_source, user_id, attendance_date, status, leave_type, check_in_time, check_out_time, late_minutes, source, marked_by_name)
+           VALUES ('staff_users', ?, ?, ?, ?, ?, ?, ?, 'system', 'Farhan Qureshi')`,
+          person.id,
+          d,
+          status,
+          leaveType,
+          cin,
+          cout,
+          late
+        );
+      }
+    }
+
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO hr_holidays (holiday_date, title, holiday_type, description, is_active)
+       VALUES (?, 'Synthetic staff day', 'company', 'Demo holiday for the attendance calendar.', 1)`,
+      holidayDay
+    );
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO hr_leave_requests
+         (user_source, user_id, user_name, leave_type, from_date, to_date, total_days, reason, status, reviewed_by_name)
+       VALUES ('staff_users', 8803, 'Meera Iyer', 'CL', ?, ?, 1.0, '[synthetic] approved casual day', 'approved', 'Farhan Qureshi')`,
+      leaveDay,
+      leaveDay
+    );
+    const year = Number(istToday.slice(0, 4));
+    for (const person of STAFF) {
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO hr_leave_balances (user_source, user_id, leave_type, year, allocated, used_days)
+         VALUES ('staff_users', ?, 'CL', ?, 12, ?),
+                ('staff_users', ?, 'SL', ?, 8, 0),
+                ('staff_users', ?, 'EL', ?, 15, 0)`,
+        person.id,
+        year,
+        person.id === 8803 ? 1 : 0,
+        person.id,
+        year,
+        person.id,
+        year
+      );
+    }
+
+    const aadhaar = documentRecord(
+      '999900001234',
+      process.env.HRMS_DOCUMENT_PEPPER || 'hrms-document-v1'
+    );
+    const pan = documentRecord(
+      'SYNTH0001Q',
+      process.env.HRMS_DOCUMENT_PEPPER || 'hrms-document-v1'
+    );
+    const offer = documentRecord(
+      'NSOFFER8804',
+      process.env.HRMS_DOCUMENT_PEPPER || 'hrms-document-v1'
+    );
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO hr_employee_documents
+         (user_source, user_id, doc_type, label, masked_number, number_last4, number_hash, status, reviewed_by_name)
+       VALUES ('staff_users', 8803, 'aadhaar', 'Aadhaar', ?, ?, ?, 'VERIFIED', 'Farhan Qureshi'),
+              ('staff_users', 8803, 'pan', 'PAN', ?, ?, ?, 'PENDING', NULL),
+              ('staff_users', 8804, 'offer_letter', 'Offer letter', ?, ?, ?, 'VERIFIED', 'Asha Kulkarni')`,
+      aadhaar.masked,
+      aadhaar.last4,
+      aadhaar.hash,
+      pan.masked,
+      pan.last4,
+      pan.hash,
+      offer.masked,
+      offer.last4,
+      offer.hash
+    );
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO hr_notifications (user_source, user_id, kind, title, body, ref_key)
+       VALUES ('staff_users', 8803, 'document_review', 'Document waiting', 'Your PAN is still pending verification.', 'seed-pan-8803'),
+              ('staff_users', 8805, 'missed_punch', 'Open session', 'You are punched in. Remember to punch out.', 'seed-open-8805')`
+    );
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO hr_punch_events
+         (user_source, user_id, punch_date, action, latitude, longitude, address, address_source, geofence_status, distance_meters, branch_id, late_minutes, created_at)
+       VALUES ('staff_users', 8805, CURDATE(), 'in', 18.5204300, 73.8567400, '12 Demo Lane, Pune', 'coordinates', 'inside', 0, ?, 0, UTC_TIMESTAMP(3)),
+              ('staff_users', 8803, CURDATE(), 'in', 18.5205000, 73.8568000, '12 Demo Lane, Pune', 'coordinates', 'inside', 12, ?, 6, UTC_TIMESTAMP(3)),
+              ('staff_users', 8803, CURDATE(), 'out', 18.5204800, 73.8567000, '12 Demo Lane, Pune', 'coordinates', 'inside', 8, ?, NULL, UTC_TIMESTAMP(3))`,
+      branchId('Pune Demo Office'),
+      branchId('Pune Demo Office'),
+      branchId('Pune Demo Office')
     );
   });
 

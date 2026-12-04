@@ -37,6 +37,8 @@ import {
   Plane,
   CalendarDays,
   Contact,
+  Clock3,
+  FileBadge,
 } from 'lucide-react';
 import { useAuthStore } from '@/store/auth-store';
 import { RoleType } from '@etaxwala/types';
@@ -815,6 +817,25 @@ function CrmLayoutContent() {
               <span>My Profile</span>
             </Link>
 
+            <Link
+              to="/crm/me"
+              onClick={handleNavClick}
+              className={`flex items-center gap-3 px-3 py-2 rounded-xl font-bold transition-all ${
+                location.pathname === '/crm/me' || location.pathname.startsWith('/crm/me/')
+                  ? 'bg-[#1B365D] text-white shadow-sm'
+                  : 'text-slate-800 hover:bg-slate-100 hover:text-[#1B365D]'
+              }`}
+            >
+              <Clock3
+                className={`w-4 h-4 shrink-0 ${
+                  location.pathname === '/crm/me' || location.pathname.startsWith('/crm/me/')
+                    ? 'text-white'
+                    : 'text-[#0F766E]'
+                }`}
+              />
+              <span>My HR</span>
+            </Link>
+
             {/* HR Management — shown to anyone holding an HR option */}
             {(can('hr:attendance_view') ||
               can('hr:attendance_manage') ||
@@ -848,6 +869,18 @@ function CrmLayoutContent() {
                     to: '/crm/hr/employees',
                     label: 'Employees',
                     icon: Contact,
+                    show: can('hr:employees_manage'),
+                  },
+                  {
+                    to: '/crm/hr/shifts',
+                    label: 'Shifts & branches',
+                    icon: Clock3,
+                    show: can('hr:employees_manage'),
+                  },
+                  {
+                    to: '/crm/hr/documents',
+                    label: 'Documents',
+                    icon: FileBadge,
                     show: can('hr:employees_manage'),
                   },
                 ]

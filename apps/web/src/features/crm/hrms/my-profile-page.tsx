@@ -9,6 +9,7 @@ import {
   CalendarCheck2,
   CalendarDays,
   Camera,
+  FileBadge,
   Clock3,
   Contact as IdCard,
   Lock,
@@ -57,8 +58,9 @@ import {
   useToast,
 } from './hrms-ui';
 import { CrmModal } from '@/components/ui/crm-modal';
+import DocumentWallet from './document-wallet';
 
-type TabKey = 'card' | 'attendance' | 'leave' | 'holidays';
+type TabKey = 'card' | 'attendance' | 'leave' | 'holidays' | 'documents';
 
 const Field = ({ label, value }: { label: string; value?: React.ReactNode }) => (
   <div>
@@ -569,11 +571,37 @@ function LeaveTab({ me, toast }: { me: MeResponse; toast: ReturnType<typeof useT
   };
   const [f, setF] = useState(blank);
   const [err, setErr] = useState('');
+  const [preview, setPreview] = useState<{
+    ok: boolean;
+    error: string | null;
+    days: number;
+    remaining: number | null;
+  } | null>(null);
   const [saving, setSaving] = useState(false);
   const load = useCallback(() => {
     api<{ data: any }>('/v1/crm/profile/me/leaves').then((r) => setD(r.data));
   }, []);
   useEffect(load, [load]);
+  useEffect(() => {
+    if (!open) return;
+    const handle = window.setTimeout(() => {
+      api<{ data: { ok: boolean; error: string | null; days: number; remaining: number | null } }>(
+        '/v1/crm/profile/me/leaves/preview',
+        {
+          method: 'POST',
+          body: {
+            ...f,
+            reason: f.reason.trim().length >= 3 ? f.reason : 'Checking balance',
+            to_date: f.is_half_day ? f.from_date : f.to_date,
+            half_day_slot: f.is_half_day ? f.half_day_slot : null,
+          },
+        }
+      )
+        .then((r) => setPreview(r.data))
+        .catch((e) => setPreview({ ok: false, error: e.message, days: 0, remaining: null }));
+    }, 250);
+    return () => window.clearTimeout(handle);
+  }, [open, f]);
   const submit = async () => {
     setSaving(true);
     setErr('');
@@ -630,8 +658,12 @@ function LeaveTab({ me, toast }: { me: MeResponse; toast: ReturnType<typeof useT
               key={b.key}
               label={b.label}
               tone={b.key === 'CL' ? 'navy' : b.key === 'SL' ? 'sky' : 'slate'}
-              value={b.used}
-              sub={`day(s) used in ${d.year}`}
+              value={b.allocated == null ? b.used : (b.remaining ?? 0)}
+              sub={
+                b.allocated == null
+                  ? `${b.used} used in ${d.year}`
+                  : `${b.remaining ?? 0} left · ${b.used} used · ${b.pending || 0} pending`
+              }
             />
           ))}
         </div>
@@ -780,7 +812,15 @@ function LeaveTab({ me, toast }: { me: MeResponse; toast: ReturnType<typeof useT
           </label>
           <p className="text-[10.5px] text-slate-400">
             Week offs and holidays inside the dates are not counted.
+            {preview
+              ? preview.ok
+                ? ` ${preview.days} day(s) will be used${preview.remaining == null ? '' : `, ${preview.remaining} will remain`}.`
+                : ''
+              : ''}
           </p>
+          {preview && !preview.ok && preview.error && (
+            <p className="text-xs text-rose-600">{preview.error}</p>
+          )}
           {err && <p className="text-xs text-rose-600">{err}</p>}
           <div className="flex justify-end gap-2 pt-1">
             <button className="btn-outline btn-sm" onClick={() => setOpen(false)}>
@@ -788,7 +828,7 @@ function LeaveTab({ me, toast }: { me: MeResponse; toast: ReturnType<typeof useT
             </button>
             <button
               className="btn-multicolor btn-sm inline-flex items-center gap-1.5"
-              disabled={saving}
+              disabled={saving || preview?.ok === false}
               onClick={submit}
             >
               <Send className="w-3.5 h-3.5" /> {saving ? 'Sending…' : 'Send to HR'}
@@ -884,7 +924,9 @@ export default function MyProfilePage() {
   const [err, setErr] = useState('');
   const [tab, setTab] = useState<TabKey>(() => {
     const t = new URLSearchParams(window.location.search).get('tab');
-    return (['card', 'attendance', 'leave', 'holidays'].includes(t || '') ? t : 'card') as TabKey;
+    return (
+      ['card', 'attendance', 'leave', 'holidays', 'documents'].includes(t || '') ? t : 'card'
+    ) as TabKey;
   });
   const toast = useToast();
   const load = useCallback(() => {
@@ -918,6 +960,11 @@ export default function MyProfilePage() {
         icon: <CalendarCheck2 className="w-3.5 h-3.5" />,
       },
       { key: 'leave' as const, label: 'Leave', icon: <Plane className="w-3.5 h-3.5" /> },
+      {
+        key: 'documents' as const,
+        label: 'Documents',
+        icon: <FileBadge className="w-3.5 h-3.5" />,
+      },
       {
         key: 'holidays' as const,
         label: 'Holidays',
@@ -959,6 +1006,7 @@ export default function MyProfilePage() {
       )}
       {tab === 'attendance' && <MyAttendance me={me} />}
       {tab === 'leave' && <LeaveTab me={me} toast={toast} />}
+      {tab === 'documents' && <DocumentWallet />}
       {tab === 'holidays' && <HolidaysTab />}
       {toast.node}
     </div>

@@ -4,24 +4,36 @@ import {
   AttendanceStatus,
   addDays,
   countLeaveDays,
+  ddmmyyyy,
   eachDate,
   monthRange,
   summarize,
+  todayBucket,
   todayIST,
   weekdayOf,
-  LEAVE_TYPES,
+  workedMinutes,
 } from './hrms-core.js';
 import {
   attendanceFor,
+  attendanceOne,
   holidaysBetween,
   hrmsTables,
-  leaveUsed,
   leavesQuery,
   loadStaff,
   pkey,
   Principal,
   StaffRow,
 } from './hrms-data.js';
+import {
+  branchFor,
+  branchesForStaff,
+  leaveAccount,
+  latestPunchesOn,
+  listNotifications,
+  listShifts,
+  notify,
+  sessionView,
+} from './hrms-suite.js';
 
 export interface CalendarDay {
   date: string;
@@ -81,6 +93,7 @@ export async function monthCalendar(staff: StaffRow, month: string) {
     .map((d) => ({ date: d.date, status: d.status as AttendanceStatus }));
   const sum = summarize(counted);
   const late = days.filter((d) => d.status === 'late');
+  const minutes = days.reduce((a, d) => a + (workedMinutes(d.check_in, d.check_out) || 0), 0);
   return {
     month,
     days,
@@ -90,14 +103,18 @@ export async function monthCalendar(staff: StaffRow, month: string) {
       unmarked: days.filter((d) => d.status === 'unmarked').length,
       late_days: late.length,
       late_minutes_total: late.reduce((a, d) => a + (d.late_minutes || 0), 0),
+      hours: Math.round((minutes / 60) * 10) / 10,
     },
   };
 }
 
-/** Approved leave days used per type in a year. No quota / balance (none exists). */
+/**
+ * Leave used, pending and remaining per type for a year.
+ * Quotas come from hr_leave_types (and a per-person override). When that table
+ * is missing, `enforced` is false and nothing is blocked — the old "days used" view.
+ */
 export async function leaveUsedByType(who: Principal, year: number) {
-  const used = await leaveUsed(who, year);
-  return LEAVE_TYPES.map((t) => ({ key: t.key, label: t.label, used: used[t.key] ?? 0 }));
+  return leaveAccount(who, year);
 }
 
 /** Working days for a leave request, using the person's weekly offs + holiday calendar. */
@@ -165,5 +182,156 @@ export async function overview(date: string = todayIST()) {
     on_leave_today: onLeave.length,
     upcoming_holidays: upcoming.slice(0, 5),
     departments: [...byDept.values()].sort((a, b) => b.total - a.total),
+  };
+}
+
+/** One in-app note if the previous working day has no punch. Deduped by date. */
+export async function noteMissedPunch(staff: StaffRow) {
+  const today = todayIST();
+  const y = addDays(today, -1);
+  if (staff.weekly_off_days.includes(weekdayOf(y))) return;
+  const who: Principal = { source: staff.source, id: staff.id };
+  const [hol, approved, rec] = await Promise.all([
+    holidaysBetween(y, y),
+    leavesQuery({ who, status: 'approved', from: y, to: y }),
+    attendanceOne(who, y),
+  ]);
+  if (hol.length || approved.length) return;
+  if (rec?.check_in) return;
+  if (
+    rec &&
+    ['leave', 'holiday', 'week_off', 'present', 'late', 'wfh', 'half_day'].includes(rec.status)
+  )
+    return;
+  await notify(who, {
+    kind: 'missed_punch',
+    title: 'Missed punch',
+    body: `No check-in was recorded for ${ddmmyyyy(y)}.`,
+    ref: y,
+  });
+}
+
+/** Employee home: open session, month counts, leave balances, unread notes. */
+export async function employeeHome(staff: StaffRow) {
+  const today = todayIST();
+  const month = today.slice(0, 7);
+  const year = Number(today.slice(0, 4));
+  const who: Principal = { source: staff.source, id: staff.id };
+  await noteMissedPunch(staff);
+  const [cal, balances, session, notes, branch, shifts] = await Promise.all([
+    monthCalendar(staff, month),
+    leaveAccount(who, year),
+    sessionView(staff),
+    listNotifications(who),
+    branchFor(who),
+    listShifts(),
+  ]);
+  const assigned = shifts.find(
+    (sh) => sh.start_time === staff.shift_start && sh.end_time === staff.shift_end
+  );
+  return {
+    today,
+    session,
+    shift: {
+      name: assigned?.name ?? (staff.shift_start ? 'Your shift' : null),
+      start: staff.shift_start,
+      end: staff.shift_end,
+      grace: staff.late_grace_minutes,
+    },
+    branch: branch
+      ? {
+          id: branch.id,
+          name: branch.name,
+          mode: branch.geofence_mode,
+          radius_meters: branch.radius_meters,
+        }
+      : null,
+    month: {
+      label: month,
+      present: cal.summary.counts.present,
+      absent: cal.summary.counts.absent,
+      late: cal.summary.counts.late,
+      leave: cal.summary.counts.leave,
+      half_day: cal.summary.counts.half_day,
+      hours: cal.summary.hours,
+      attendance_rate: cal.summary.attendance_rate,
+    },
+    balances,
+    notifications: notes,
+    unread: notes.filter((n) => !n.is_read).length,
+    geocode_configured: ['nominatim', 'openstreetmap', 'google', 'google_maps'].includes(
+      String(process.env.HRMS_GEOCODE_PROVIDER || '').toLowerCase()
+    ),
+  };
+}
+
+/** HR today board: in / out / late / on leave, with the latest punch address. */
+export async function todayBoard(date: string = todayIST()) {
+  const staff = await loadStaff();
+  const weekday = weekdayOf(date);
+  const [records, holidaysToday, onLeave, branchMap, punchMap] = await Promise.all([
+    attendanceFor(date, date),
+    holidaysBetween(date, date),
+    leavesQuery({ status: 'approved', from: date, to: date }),
+    branchesForStaff(),
+    latestPunchesOn(date),
+  ]);
+  const holiday = holidaysToday[0]?.title ?? null;
+  const rows: any[] = [];
+  for (const s of staff) {
+    const r = records.find((x) => x.user_source === s.source && x.user_id === s.id) || null;
+    const leave = onLeave.find((l) => l.user_source === s.source && l.user_id === s.id);
+    const suggested = r
+      ? null
+      : holiday
+        ? 'holiday'
+        : s.weekly_off_days.includes(weekday)
+          ? 'week_off'
+          : leave
+            ? 'leave'
+            : null;
+    const bucket = todayBucket({
+      status: r?.status ?? null,
+      checkIn: r?.check_in ?? null,
+      checkOut: r?.check_out ?? null,
+      lateMinutes: r?.late_minutes ?? null,
+      suggested: suggested as 'holiday' | 'week_off' | 'leave' | null,
+    });
+    const last = punchMap.get(pkey({ source: s.source, id: s.id })) || null;
+    const branch = branchMap.get(pkey({ source: s.source, id: s.id }));
+    rows.push({
+      source: s.source,
+      id: s.id,
+      name: s.name,
+      employee_code: s.employee_code,
+      department: s.department,
+      photo: s.photo,
+      bucket,
+      still_in: Boolean(r?.check_in && !r?.check_out),
+      status: r?.status ?? null,
+      check_in: r?.check_in ?? null,
+      check_out: r?.check_out ?? null,
+      late_minutes: r?.late_minutes ?? null,
+      early_leave_minutes: last?.action === 'out' ? last.early_leave_minutes : null,
+      address: last?.address ?? null,
+      geofence_status: last?.geofence_status ?? null,
+      branch: branch?.name ?? null,
+      leave_type: leave?.leave_type ?? r?.leave_type ?? null,
+    });
+  }
+  const count = (b: string) => rows.filter((r) => r.bucket === b).length;
+  return {
+    date,
+    weekday,
+    holiday,
+    counts: {
+      in: count('in'),
+      out: count('out'),
+      late: count('late'),
+      leave: count('leave'),
+      absent: count('absent'),
+      unmarked: count('unmarked'),
+    },
+    rows,
   };
 }
