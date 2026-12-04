@@ -38,6 +38,7 @@ import { prisma } from './config/db.js';
 import settingsRoutes from './routes/settings.routes.js';
 import marketingAutomationRoutes from './routes/marketing-automation.routes.js';
 import { companyCode, leadEmail } from './services/tenant-settings.service.js';
+import { startMarketingWorker } from './services/marketing-worker.js';
 import { authRateLimit, apiRateLimit } from './middleware/rate-limit.middleware.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -308,6 +309,8 @@ app.use(notFoundHandler);
 app.use(errorHandler);
 
 // ─── Start Server with WebSocket Support ──────────────────────────────────────
+if (process.env.MARKETING_AUTOMATION_WORKER === 'on') startMarketingWorker();
+
 httpServer.listen(env.PORT, () => {
   logger.info('✅ ETaxwala 2.0 API Server running with WebSockets', {
     port: env.PORT,
