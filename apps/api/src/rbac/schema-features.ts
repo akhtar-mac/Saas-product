@@ -21,6 +21,15 @@ const WATCHED = [
   'hr_attendance_records',
   'hr_holidays',
   'hr_leave_requests',
+  'hr_branches',
+  'hr_shifts',
+  'hr_shift_assignments',
+  'hr_branch_assignments',
+  'hr_leave_types',
+  'hr_leave_balances',
+  'hr_employee_documents',
+  'hr_notifications',
+  'hr_punch_events',
 ];
 
 async function load(): Promise<Map<string, Set<string>>> {

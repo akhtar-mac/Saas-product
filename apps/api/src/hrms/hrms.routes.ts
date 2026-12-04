@@ -15,6 +15,7 @@ import {
   holidaySchema,
   hrProfileSchema,
   isISODate,
+  branchSchema,
   lateMinutes,
   markSchema,
   MarkInput,
@@ -22,9 +23,11 @@ import {
   normTime,
   resolveStatus,
   shiftEndFor,
+  shiftSchema,
   time12,
   todayIST,
   weekdayOf,
+  workedMinutes,
 } from './hrms-core.js';
 import {
   attendanceFor,
@@ -41,7 +44,30 @@ import {
   writeAttendance,
 } from './hrms-data.js';
 import { audit, h, HttpError, Me, meOf, requirePerm, tablesMissing } from './hrms-http.js';
-import { leaveUsedByType, leaveDaysFor, monthCalendar, overview } from './hrms-service.js';
+import {
+  leaveUsedByType,
+  leaveDaysFor,
+  monthCalendar,
+  overview,
+  todayBoard,
+} from './hrms-service.js';
+import {
+  archiveBranch,
+  archiveShift,
+  assignBranch,
+  assignShift,
+  listBranches,
+  listDocuments,
+  listLeaveTypes,
+  listShifts,
+  notify,
+  refreshLeaveUsage,
+  reviewDocument,
+  saveBranch,
+  saveLeaveType,
+  saveShift,
+  setLeaveAllocation,
+} from './hrms-suite.js';
 import { saveStaffPhoto, staffPhotoUpload } from './staff-photos.js';
 
 const router = Router();
@@ -272,6 +298,7 @@ async function monthlyGrid(month: string, q: any) {
         status: d.status,
         derived: d.derived,
         late: d.late_minutes ?? null,
+        hours: workedMinutes(d.check_in, d.check_out),
       })),
       summary: cal.summary,
     });
@@ -311,6 +338,7 @@ router.get(
       'Half days',
       'Leave',
       'Absent',
+      'Hours',
       'Attendance %',
     ];
     const lines = [head.map(csvCell).join(',')];
@@ -333,6 +361,7 @@ router.get(
           r.summary.counts.half_day,
           r.summary.counts.leave,
           r.summary.counts.absent,
+          r.summary.hours,
           r.summary.attendance_rate ?? '',
         ]
           .map(csvCell)
@@ -457,6 +486,14 @@ router.post(
         marked.push(d);
       }
     }
+    const year = Number(String(l.from_date).slice(0, 4));
+    await refreshLeaveUsage(who, l.leave_type, year);
+    await notify(who, {
+      kind: 'leave_decision',
+      title: 'Leave approved',
+      body: `Your ${l.leave_type} leave (${ddmmyyyy(l.from_date)} – ${ddmmyyyy(l.to_date)}) was approved.`,
+      ref: `leave-${id}-approved`,
+    });
     audit(req, res, me, {
       module: 'HR',
       action: 'leave.approve',
@@ -491,6 +528,15 @@ router.post(
       me.name.slice(0, 150),
       remark,
       id
+    );
+    await notify(
+      { source: l.user_source, id: l.user_id },
+      {
+        kind: 'leave_decision',
+        title: 'Leave rejected',
+        body: `Your ${l.leave_type} leave (${ddmmyyyy(l.from_date)} – ${ddmmyyyy(l.to_date)}) was rejected. ${remark}`,
+        ref: `leave-${id}-rejected`,
+      }
     );
     audit(req, res, me, {
       module: 'HR',
@@ -807,6 +853,365 @@ router.post(
       newState: { profile_photo: filename },
     });
     res.json({ success: true, data: await loadOne(who) });
+  })
+);
+
+// ─── Today board ─────────────────────────────────────────────────────────────
+router.get(
+  '/today',
+  h(async (req, res) => {
+    await need(req, ...VIEW);
+    const date = isISODate(req.query.date) ? (req.query.date as string) : todayIST();
+    res.json({ success: true, data: await todayBoard(date) });
+  })
+);
+
+// ─── Shifts ──────────────────────────────────────────────────────────────────
+router.get(
+  '/shifts',
+  h(async (req, res) => {
+    await need(req, 'hr:employees_manage', 'hr:attendance_view');
+    res.json({ success: true, data: await listShifts() });
+  })
+);
+
+router.post(
+  '/shifts',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:employees_manage');
+    const b = shiftSchema.parse(req.body ?? {});
+    const row = await saveShift({
+      name: b.name,
+      start_time: normTime(b.start_time) || b.start_time,
+      end_time: normTime(b.end_time) || b.end_time,
+      grace_minutes: b.grace_minutes,
+    });
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'shift.create',
+      resource: 'hr_shifts',
+      resourceId: row.id,
+      summary: `Added shift ${row.name} (${row.start_time}–${row.end_time}, grace ${row.grace_minutes} min)`,
+      newState: row,
+    });
+    res.status(201).json({ success: true, data: row });
+  })
+);
+
+router.patch(
+  '/shifts/:id',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:employees_manage');
+    const id = Number(req.params.id);
+    const current = (await listShifts()).find((s) => s.id === id);
+    if (!current) throw new HttpError(404, 'Shift not found.');
+    const b = shiftSchema.parse({ ...current, ...(req.body ?? {}) });
+    const row = await saveShift(
+      {
+        name: b.name,
+        start_time: normTime(b.start_time) || b.start_time,
+        end_time: normTime(b.end_time) || b.end_time,
+        grace_minutes: b.grace_minutes,
+      },
+      id
+    );
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'shift.update',
+      resource: 'hr_shifts',
+      resourceId: id,
+      summary: `Updated shift ${row.name}`,
+      oldState: current,
+      newState: row,
+    });
+    res.json({ success: true, data: row });
+  })
+);
+
+router.delete(
+  '/shifts/:id',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:employees_manage');
+    const id = Number(req.params.id);
+    await archiveShift(id);
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'shift.archive',
+      resource: 'hr_shifts',
+      resourceId: id,
+      summary: `Archived shift #${id}`,
+    });
+    res.json({ success: true });
+  })
+);
+
+router.post(
+  '/shifts/assign',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:employees_manage');
+    const source = req.body?.user_source;
+    const id = Number(req.body?.user_id);
+    const shiftId = Number(req.body?.shift_id);
+    if (!isSource(source) || !id || !shiftId)
+      throw new HttpError(400, 'Pick a person and a shift.');
+    const who = { source, id };
+    const staff = await loadOne(who);
+    if (!staff) throw new HttpError(404, 'Staff member not found.');
+    const shift = await assignShift(who, shiftId, {
+      source: me.ctx.profile.source,
+      id: me.ctx.profile.id,
+    });
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'shift.assign',
+      resource: 'hr_shift_assignments',
+      resourceId: `${source}:${id}`,
+      summary: `Assigned ${staff.name} to ${shift.name} (${shift.start_time}–${shift.end_time})`,
+      newState: shift,
+    });
+    res.json({ success: true, data: await loadOne(who) });
+  })
+);
+
+// ─── Branches / geofence ─────────────────────────────────────────────────────
+router.get(
+  '/branches',
+  h(async (req, res) => {
+    await need(req, 'hr:employees_manage', 'hr:attendance_view');
+    res.json({ success: true, data: await listBranches() });
+  })
+);
+
+router.post(
+  '/branches',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:employees_manage');
+    const b = branchSchema.parse(req.body ?? {});
+    const row = await saveBranch(b);
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'branch.create',
+      resource: 'hr_branches',
+      resourceId: row.id,
+      summary: `Added branch ${row.name} (geofence ${row.geofence_mode})`,
+      newState: row,
+    });
+    res.status(201).json({ success: true, data: row });
+  })
+);
+
+router.patch(
+  '/branches/:id',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:employees_manage');
+    const id = Number(req.params.id);
+    const current = (await listBranches(true)).find((b) => b.id === id);
+    if (!current) throw new HttpError(404, 'Branch not found.');
+    const b = branchSchema.parse({ ...current, ...(req.body ?? {}) });
+    const row = await saveBranch(b, id);
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'branch.update',
+      resource: 'hr_branches',
+      resourceId: id,
+      summary: `Updated branch ${row.name}`,
+      oldState: current,
+      newState: row,
+    });
+    res.json({ success: true, data: row });
+  })
+);
+
+router.delete(
+  '/branches/:id',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:employees_manage');
+    const id = Number(req.params.id);
+    await archiveBranch(id);
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'branch.archive',
+      resource: 'hr_branches',
+      resourceId: id,
+      summary: `Archived branch #${id}`,
+    });
+    res.json({ success: true });
+  })
+);
+
+router.post(
+  '/branches/assign',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:employees_manage');
+    const source = req.body?.user_source;
+    const id = Number(req.body?.user_id);
+    const branchId =
+      req.body?.branch_id == null || req.body?.branch_id === '' ? null : Number(req.body.branch_id);
+    if (!isSource(source) || !id) throw new HttpError(400, 'Pick a person.');
+    const who = { source, id };
+    const staff = await loadOne(who);
+    if (!staff) throw new HttpError(404, 'Staff member not found.');
+    await assignBranch(who, branchId);
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'branch.assign',
+      resource: 'hr_branch_assignments',
+      resourceId: `${source}:${id}`,
+      summary: branchId
+        ? `Assigned ${staff.name} to branch #${branchId}`
+        : `Cleared ${staff.name}'s branch`,
+    });
+    res.json({ success: true });
+  })
+);
+
+// ─── Leave quotas ────────────────────────────────────────────────────────────
+router.get(
+  '/leave-types',
+  h(async (req, res) => {
+    await need(req, 'hr:leaves_approve', 'hr:employees_manage');
+    res.json({ success: true, data: await listLeaveTypes() });
+  })
+);
+
+router.patch(
+  '/leave-types/:key',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:leaves_approve', 'hr:employees_manage');
+    const key = String(req.params.key || '').toUpperCase();
+    const quota =
+      req.body?.annual_quota === null || req.body?.annual_quota === ''
+        ? null
+        : req.body?.annual_quota === undefined
+          ? undefined
+          : Number(req.body.annual_quota);
+    if (
+      quota !== undefined &&
+      quota !== null &&
+      (!Number.isFinite(quota) || quota < 0 || quota > 366)
+    ) {
+      throw new HttpError(400, 'Quota must be empty (unlimited) or a number from 0 to 366.');
+    }
+    const row = await saveLeaveType(key, {
+      label: typeof req.body?.label === 'string' ? req.body.label : undefined,
+      annual_quota: quota,
+    });
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'leave_type.update',
+      resource: 'hr_leave_types',
+      resourceId: key,
+      summary: `Set ${key} quota to ${quota === null ? 'unlimited' : quota}`,
+      newState: row,
+    });
+    res.json({ success: true, data: row });
+  })
+);
+
+router.put(
+  '/leave-balances',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:leaves_approve', 'hr:employees_manage');
+    const source = req.body?.user_source;
+    const id = Number(req.body?.user_id);
+    const type = String(req.body?.leave_type || '').toUpperCase();
+    const year = Number(req.body?.year) || Number(todayIST().slice(0, 4));
+    const allocated =
+      req.body?.allocated === null || req.body?.allocated === ''
+        ? null
+        : Number(req.body?.allocated);
+    if (!isSource(source) || !id || !type)
+      throw new HttpError(400, 'Pick a person and a leave type.');
+    if (allocated !== null && (!Number.isFinite(allocated) || allocated < 0 || allocated > 366)) {
+      throw new HttpError(400, 'Balance must be empty or a number from 0 to 366.');
+    }
+    await setLeaveAllocation({ source, id }, type, year, allocated);
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'leave_balance.set',
+      resource: 'hr_leave_balances',
+      resourceId: `${source}:${id}:${type}:${year}`,
+      summary: `Set ${type} balance for ${year} to ${allocated === null ? 'the type default' : allocated}`,
+    });
+    res.json({ success: true, data: await leaveUsedByType({ source, id }, year) });
+  })
+);
+
+// ─── Document wallet (HR review) ─────────────────────────────────────────────
+router.get(
+  '/documents',
+  h(async (req, res) => {
+    await need(req, 'hr:employees_manage');
+    const all = await listDocuments();
+    const status = String(req.query.status || '');
+    const docs = status ? all.filter((d) => d.status === status) : all;
+    const staff = await loadStaff({ includeInactive: true });
+    const by = new Map(staff.map((s) => [pkey({ source: s.source, id: s.id }), s]));
+    res.json({
+      success: true,
+      data: docs.map((d) => {
+        const s = by.get(`${d.user_source}:${d.user_id}`);
+        return {
+          ...d,
+          name: s?.name || 'Staff',
+          employee_code: s?.employee_code || null,
+          department: s?.department || null,
+        };
+      }),
+    });
+  })
+);
+
+async function decideDocument(
+  req: Request,
+  res: import('express').Response,
+  status: 'VERIFIED' | 'REJECTED'
+) {
+  const me = await need(req, 'hr:employees_manage');
+  const id = Number(req.params.id);
+  const remark =
+    String(req.body?.remark ?? '')
+      .trim()
+      .slice(0, 300) || null;
+  if (status === 'REJECTED' && (!remark || remark.length < 3)) {
+    throw new HttpError(400, 'Please write a short reason for rejecting.');
+  }
+  const row = await reviewDocument(id, status, remark, me.name);
+  if (!row) throw new HttpError(404, 'Document not found.');
+  await notify(
+    { source: row.user_source, id: row.user_id },
+    {
+      kind: 'document_review',
+      title: status === 'VERIFIED' ? 'Document verified' : 'Document rejected',
+      body:
+        status === 'VERIFIED'
+          ? `Your ${row.doc_type.replace(/_/g, ' ')} was verified.`
+          : `Your ${row.doc_type.replace(/_/g, ' ')} was rejected. ${remark}`,
+      ref: `doc-${id}-${status}`,
+    }
+  );
+  audit(req, res, me, {
+    module: 'HR',
+    action: status === 'VERIFIED' ? 'document.verify' : 'document.reject',
+    resource: 'hr_employee_documents',
+    resourceId: id,
+    summary: `${status === 'VERIFIED' ? 'Verified' : 'Rejected'} ${row.doc_type} (${row.masked_number || 'no number'})`,
+    newState: { status, remark },
+  });
+  res.json({ success: true, data: row });
+}
+
+router.post(
+  '/documents/:id/verify',
+  h(async (req, res) => {
+    await decideDocument(req, res, 'VERIFIED');
+  })
+);
+
+router.post(
+  '/documents/:id/reject',
+  h(async (req, res) => {
+    await decideDocument(req, res, 'REJECTED');
   })
 );
 

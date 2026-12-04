@@ -13,6 +13,7 @@ import {
   Table2,
   Users,
 } from 'lucide-react';
+import HrTodayBoard from './hr-today-board';
 import {
   api,
   AttendanceStatus,
@@ -566,7 +567,7 @@ function MonthlyRegister() {
 }
 
 export default function HrAttendancePage() {
-  const [tab, setTab] = useState<'daily' | 'monthly'>('daily');
+  const [tab, setTab] = useState<'today' | 'daily' | 'monthly'>('today');
   const [o, setO] = useState<any>(null);
   const [me, setMe] = useState<{ hr: Record<string, boolean> } | null>(null);
   const loadO = useCallback(() => {
@@ -628,6 +629,11 @@ export default function HrAttendancePage() {
       <Tabs
         tabs={[
           {
+            key: 'today' as const,
+            label: 'Today board',
+            icon: <Users className="w-3.5 h-3.5" />,
+          },
+          {
             key: 'daily' as const,
             label: 'Daily sheet',
             icon: <CalendarCheck2 className="w-3.5 h-3.5" />,
@@ -641,7 +647,9 @@ export default function HrAttendancePage() {
         value={tab}
         onChange={setTab}
       />
-      {tab === 'daily' ? (
+      {tab === 'today' ? (
+        <HrTodayBoard />
+      ) : tab === 'daily' ? (
         <DailySheet canManage={canManage} onChanged={loadO} />
       ) : (
         <MonthlyRegister />
