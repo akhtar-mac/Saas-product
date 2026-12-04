@@ -131,11 +131,11 @@ export default function CrmLoginPage() {
             Unified Enterprise CRM
           </h2>
           <p className="text-sm text-slate-500 mt-2 leading-relaxed">
-            16 specialized role dashboards connected to a live PostgreSQL database with 66 tables.
+            16 specialized role dashboards for this workspace.
           </p>
           <div className="mt-4 inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-700">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            Live DB: 66 Tables Active
+            Workspace ready
           </div>
         </div>
       </div>
@@ -173,7 +173,7 @@ export default function CrmLoginPage() {
                   <Mail className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
                   <input
                     type="email"
-                    placeholder="admin@etaxwala.com"
+                    placeholder="name@company.com"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     className="w-full pl-10 pr-4 py-3 rounded-xl border border-[#EAE6DD] text-sm text-slate-900 focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all bg-white"
