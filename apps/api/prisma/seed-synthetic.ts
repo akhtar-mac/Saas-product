@@ -184,6 +184,21 @@ async function main() {
     }
   });
 
+  // The login reads the `users` row first and maps user_type to a legacy role. The People lead
+  // has no legacy code and the manager codes differ, so pin each demo person to the intended RBAC role.
+  await step('rbac roles for demo people', async () => {
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM rbac_user_access WHERE user_source = 'users' AND user_id BETWEEN 8801 AND 8805`
+    );
+    for (const person of STAFF) {
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO rbac_user_access (user_source, user_id, role_id, updated_by) VALUES ('users', ?, ?, 8801)`,
+        person.id,
+        person.role
+      );
+    }
+  });
+
   await step('categories and services', async () => {
     await prisma
       .$executeRawUnsafe(
