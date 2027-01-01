@@ -46,7 +46,7 @@ const INITIAL_LEADS: Lead[] = [
     addedBy: 'Facebook',
     isAssign: false,
     leadScore: '85%',
-    leadSource: 'ETaxwala',
+    leadSource: 'Main',
     fDate: '2026-07-01',
     assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
@@ -74,7 +74,7 @@ const INITIAL_LEADS: Lead[] = [
     addedBy: 'Facebook',
     isAssign: false,
     leadScore: '70%',
-    leadSource: 'ETaxwala',
+    leadSource: 'Main',
     fDate: '2026-07-04',
     assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
@@ -100,7 +100,7 @@ const INITIAL_LEADS: Lead[] = [
     addedBy: 'Facebook',
     isAssign: false,
     leadScore: '92%',
-    leadSource: 'ETaxwala',
+    leadSource: 'Main',
     fDate: '2026-07-20',
     assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
@@ -126,7 +126,7 @@ const INITIAL_LEADS: Lead[] = [
     addedBy: 'Facebook',
     isAssign: false,
     leadScore: '60%',
-    leadSource: 'ETaxwala',
+    leadSource: 'Main',
     fDate: '2026-08-01',
     assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
@@ -152,7 +152,7 @@ const INITIAL_LEADS: Lead[] = [
     addedBy: 'Facebook',
     isAssign: false,
     leadScore: '50%',
-    leadSource: 'ETaxwala',
+    leadSource: 'Main',
     fDate: 'No Date',
     assignTo: 'Not Assigned',
     assignDate: '2026-09-04 00:00:00',
@@ -170,7 +170,7 @@ const INITIAL_LEADS: Lead[] = [
     addedBy: 'Facebook',
     isAssign: false,
     leadScore: '75%',
-    leadSource: 'ETaxwala',
+    leadSource: 'Main',
     fDate: '2026-07-20',
     assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
@@ -188,7 +188,7 @@ const INITIAL_LEADS: Lead[] = [
     addedBy: 'Facebook',
     isAssign: false,
     leadScore: '80%',
-    leadSource: 'ETaxwala',
+    leadSource: 'Main',
     fDate: 'No Date',
     assignTo: 'Not Assigned',
     assignDate: '2026-09-04 00:00:00',
@@ -206,7 +206,7 @@ const INITIAL_LEADS: Lead[] = [
     addedBy: 'Facebook',
     isAssign: false,
     leadScore: '65%',
-    leadSource: 'ETaxwala',
+    leadSource: 'Main',
     fDate: 'No Date',
     assignTo: 'Not Assigned',
     assignDate: '2026-09-04 00:00:00',
@@ -224,7 +224,7 @@ const INITIAL_LEADS: Lead[] = [
     addedBy: 'Facebook',
     isAssign: false,
     leadScore: '55%',
-    leadSource: 'ETaxwala',
+    leadSource: 'Main',
     fDate: 'No Date',
     assignTo: 'Not Assigned',
     assignDate: '2026-09-04 00:00:00',
@@ -242,7 +242,7 @@ const INITIAL_LEADS: Lead[] = [
     addedBy: 'Demo Agent',
     isAssign: true,
     leadScore: '88%',
-    leadSource: 'ETaxwala',
+    leadSource: 'Main',
     fDate: '2026-07-20',
     assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
@@ -361,7 +361,7 @@ function mapApiLead(l: any, i: number): Lead {
     state: l.state || 'Maharashtra',
     city: l.city || 'Pune',
     service: l.service || 'Business Registration',
-    addedBy: l.addedBy || l.source || 'ETaxwala',
+    addedBy: l.addedBy || l.source || 'Main',
     isAssign: Boolean(l.isAssign),
     leadScore:
       l.leadScore ||
@@ -371,7 +371,7 @@ function mapApiLead(l: any, i: number): Lead {
       : l.quoted_price
         ? `₹${Number(l.quoted_price).toLocaleString()}`
         : 'N/A',
-    leadSource: l.source || 'ETaxwala',
+    leadSource: l.source || 'Main',
     fDate: l.followupDate || 'No Date',
     assignTo: l.assignTo || 'Not Assigned',
     assignDate: l.assignDate || l.date?.split('T')[0] || '',
@@ -1706,7 +1706,7 @@ export default function CrmLeadsPage() {
             ? 'Udyami Kisan'
             : targetBrand === 'sahakar'
               ? 'Sahakar Samriddhi'
-              : 'ETaxwala';
+              : 'Main leads';
         alert(`New lead saved to ${brandName} database successfully!`);
       } else {
         alert(data.error || 'Failed to create lead');
@@ -2240,7 +2240,12 @@ export default function CrmLeadsPage() {
                         ? 'Udyami Kisan'
                         : item.leadSource?.toLowerCase().includes('sahakar')
                           ? 'Sahakar'
-                          : 'ETaxwala'}
+                          : item.leadSource &&
+                              !['etaxwala', 'synthetic', 'main'].includes(
+                                item.leadSource.toLowerCase()
+                              )
+                            ? item.leadSource
+                            : 'Main'}
                     </span>
                   </td>
 
