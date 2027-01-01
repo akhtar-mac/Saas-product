@@ -14,9 +14,14 @@ import {
   X,
   UserCheck,
   Loader2,
+  Pencil,
+  Save,
+  CalendarDays,
 } from 'lucide-react';
 import { useAuthStore } from '@/store/auth-store';
 import { API_BASE_URL } from '@/lib/api-base';
+import { ListExportToolbar } from './export/list-export-toolbar';
+import { standardCrmColumns } from './export/list-export';
 
 interface TaskTimelineStep {
   id: number;
@@ -59,6 +64,27 @@ interface OperationTask {
   timeline: TaskTimelineStep[];
 }
 
+const TASK_STATUS_LABEL: Record<OperationTask['status'], string> = {
+  completed: 'Completed',
+  wip: 'Work In Progress',
+  pendingfromclient: 'Pending From Client',
+  invoiced: 'Invoiced',
+  returnback: 'Return Back',
+  cancel: 'Cancelled',
+  feespending: 'Fees Pending',
+  onhold: 'On Hold',
+  'not-started': 'Not Started',
+};
+
+const taskExportColumns = standardCrmColumns<OperationTask>({
+  customerName: (task) => task.customerName,
+  phone: (task) => task.phone,
+  taskOrService: (task) => task.taskName || task.service,
+  assignedTo: (task) => task.assignTo,
+  assignedBy: (task) => (task.assignBy && task.assignBy !== 'N/A' ? task.assignBy : task.addedBy),
+  status: (task) => TASK_STATUS_LABEL[task.status] || task.status,
+});
+
 export default function CrmTasksPage() {
   const { staffUser, staffToken } = useAuthStore();
   const location = useLocation();
@@ -75,6 +101,8 @@ export default function CrmTasksPage() {
   const [loading, setLoading] = useState(true);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [expandedId, setExpandedId] = useState<number | null>(null);
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const [tableViewportWidth, setTableViewportWidth] = useState<number>(0);
   const [searchTerm, setSearchTerm] = useState('');
   const [pageSize, setPageSize] = useState(10);
   const [currentPage, setCurrentPage] = useState(1);
@@ -121,6 +149,10 @@ export default function CrmTasksPage() {
   const [assignTargetTask, setAssignTargetTask] = useState<OperationTask | null>(null);
   const [assignUser, setAssignUser] = useState('');
   const [assignDueDate, setAssignDueDate] = useState('');
+  // Change Due Date modal (calendar picker)
+  const [dueDateModalOpen, setDueDateModalOpen] = useState(false);
+  const [dueDateValue, setDueDateValue] = useState('');
+  const [dueDateSaving, setDueDateSaving] = useState(false);
 
   // Effort Modal Timer state
   const [isTimerRunning, setIsTimerRunning] = useState(false);
@@ -142,6 +174,13 @@ export default function CrmTasksPage() {
   // Table expand timeline
   const [tableTimeline, setTableTimeline] = useState<Record<number, any[]>>({});
   const [tableTlLoading, setTableTlLoading] = useState<Record<number, boolean>>({});
+  const [selectedTl, setSelectedTl] = useState<{ taskId: number; entry: any } | null>(null);
+  const [tlEditText, setTlEditText] = useState('');
+  const [tlEditSaving, setTlEditSaving] = useState(false);
+  const [tlEditFeedback, setTlEditFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
   // Status maps
   const STATUS_LABELS_MAP: Record<number, string> = {
     1: 'Not Started',
@@ -470,6 +509,37 @@ export default function CrmTasksPage() {
     }
   };
 
+  const handleDueDateSave = async () => {
+    if (!dueDateValue) {
+      alert('Please select a due date.');
+      return;
+    }
+    setDueDateSaving(true);
+    try {
+      const res = await fetch(`${API_BASE}/v1/crm/tasks/update-due-date`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task_ids: Array.from(selectedIds),
+          due_date: dueDateValue,
+        }),
+      });
+      const result = await res.json();
+      if (result.success) {
+        alert(`Due date updated for ${selectedIds.size} tasks.`);
+        setDueDateModalOpen(false);
+        setSelectedIds(new Set());
+        loadTasksFromApi();
+      } else {
+        alert(result.message || 'Failed to update due dates');
+      }
+    } catch {
+      alert('Network error while updating due dates.');
+    } finally {
+      setDueDateSaving(false);
+    }
+  };
+
   const handleSaveEffort = async () => {
     if (!effortModalTask || !staffUser?.id) return;
     const statusCode = Number(effortStatus) || 1;
@@ -565,6 +635,46 @@ export default function CrmTasksPage() {
     }
   };
 
+  // Track visible width of the table scroll viewport so expanded timelines never stretch table columns
+  useEffect(() => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    const updateWidth = () => setTableViewportWidth(el.clientWidth);
+    updateWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Minimize expanded timeline when clicking anywhere outside it (or pressing Escape)
+  useEffect(() => {
+    if (expandedId === null) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest('[data-timeline-panel="true"]')) return;
+      if (target.closest('[data-timeline-toggle]')) return;
+      setExpandedId(null);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (selectedTl) {
+          setSelectedTl(null);
+          setTlEditFeedback(null);
+          return;
+        }
+        setExpandedId(null);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [expandedId, selectedTl]);
+
   // Fetch work timeline for table expand
   const loadTableTimeline = async (taskId: number) => {
     setTableTlLoading((prev) => ({ ...prev, [taskId]: true }));
@@ -578,6 +688,70 @@ export default function CrmTasksPage() {
       /* ignore */
     } finally {
       setTableTlLoading((prev) => ({ ...prev, [taskId]: false }));
+    }
+  };
+
+  const toggleTimeline = (taskId: number) => {
+    setSelectedTl(null);
+    setTlEditFeedback(null);
+    if (expandedId === taskId) {
+      setExpandedId(null);
+      return;
+    }
+    setExpandedId(taskId);
+    loadTableTimeline(taskId);
+  };
+
+  const openTimelineComment = (taskId: number, entry: any) => {
+    setSelectedTl({ taskId, entry });
+    setTlEditText(String(entry.work || ''));
+    setTlEditFeedback(null);
+  };
+
+  const saveTimelineComment = async () => {
+    if (!selectedTl?.entry?.id) return;
+    const trimmed = tlEditText.trim();
+    if (!trimmed) {
+      setTlEditFeedback({ type: 'err', text: 'Comment cannot be empty.' });
+      return;
+    }
+    setTlEditSaving(true);
+    setTlEditFeedback(null);
+    try {
+      const res = await fetch(
+        `${API_BASE}/v1/crm/ops-employee/work-timeline/${selectedTl.entry.id}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staffToken}` },
+          body: JSON.stringify({ work: trimmed }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        setTlEditFeedback({ type: 'err', text: data?.message || 'Failed to update comment.' });
+        return;
+      }
+      const updated = data.data || { ...selectedTl.entry, work: trimmed };
+      setTableTimeline((prev) => ({
+        ...prev,
+        [selectedTl.taskId]: (prev[selectedTl.taskId] || []).map((row: any) =>
+          Number(row.id) === Number(selectedTl.entry.id) ? { ...row, ...updated } : row
+        ),
+      }));
+      if (effortModalTask?.id === selectedTl.taskId) {
+        setEffortTimeline((prev) =>
+          prev.map((row: any) =>
+            Number(row.id) === Number(selectedTl.entry.id) ? { ...row, ...updated } : row
+          )
+        );
+      }
+      setSelectedTl({ taskId: selectedTl.taskId, entry: { ...selectedTl.entry, ...updated } });
+      setTlEditText(String(updated.work || trimmed));
+      setTlEditFeedback({ type: 'ok', text: 'Comment saved.' });
+    } catch {
+      setTlEditFeedback({ type: 'err', text: 'Network error while saving comment.' });
+    } finally {
+      setTlEditSaving(false);
     }
   };
 
@@ -622,18 +796,41 @@ export default function CrmTasksPage() {
     }
   }, [effortModalTask?.id]);
 
-  const filteredTasks = tasks.filter(
-    (t) =>
-      t.taskName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      t.customerName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      t.service.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      t.assignTo.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  const normalizedQuery = searchTerm.trim().toLowerCase();
+  const filteredTasks = tasks.filter((t) => {
+    if (fromDate && (!t.dueDate || t.dueDate === 'N/A' || t.dueDate < fromDate)) return false;
+    if (toDate && (!t.dueDate || t.dueDate === 'N/A' || t.dueDate > toDate)) return false;
+    if (!normalizedQuery) return true;
+    const statusLabel = (TASK_STATUS_LABEL[t.status] || '').toLowerCase();
+    const shortStatus = (STATUS_SHORT_MAP[t.status] || '').toLowerCase();
+    return [
+      t.taskName,
+      t.customerName,
+      t.companyName,
+      t.phone,
+      t.email,
+      t.service,
+      t.assignTo,
+      t.addedBy,
+      t.assignBy,
+      t.assignDate,
+      t.dueDate,
+      statusLabel,
+      shortStatus,
+      t.status,
+      String(t.id),
+    ].some((field) => (field || '').toLowerCase().includes(normalizedQuery));
+  });
 
-  // Pagination logic
-  const totalPages = Math.ceil(filteredTasks.length / pageSize);
-  const startIndex = (currentPage - 1) * pageSize;
-  const endIndex = startIndex + pageSize;
+  // Pagination logic. pageSize < 0 means every filtered row (the Show "All" option).
+  const showingAllTasks = pageSize < 0;
+  const effectivePageSize = showingAllTasks ? Math.max(filteredTasks.length, 1) : pageSize;
+  const totalPages = Math.max(1, Math.ceil(filteredTasks.length / effectivePageSize));
+  const safePage = Math.min(currentPage, totalPages);
+  const startIndex = (safePage - 1) * effectivePageSize;
+  const endIndex = showingAllTasks
+    ? filteredTasks.length
+    : Math.min(startIndex + effectivePageSize, filteredTasks.length);
   const paginatedTasks = filteredTasks.slice(startIndex, endIndex);
 
   const handlePageChange = (page: number) => {
@@ -790,34 +987,13 @@ export default function CrmTasksPage() {
         <div className="flex items-center gap-2.5 pt-1">
           {!isOpsEmployee && (
             <button
-              onClick={async () => {
+              onClick={() => {
                 if (selectedIds.size === 0) {
                   alert('Please select at least one task to update due date.');
                   return;
                 }
-                const nd = prompt('Enter new due date (YYYY-MM-DD):');
-                if (nd) {
-                  try {
-                    const res = await fetch(`${API_BASE}/v1/crm/tasks/update-due-date`, {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        task_ids: Array.from(selectedIds),
-                        due_date: nd,
-                      }),
-                    });
-                    const result = await res.json();
-                    if (result.success) {
-                      alert(`Due date updated for ${selectedIds.size} tasks.`);
-                      setSelectedIds(new Set());
-                      loadTasksFromApi();
-                    } else {
-                      alert(result.message || 'Failed to update due dates');
-                    }
-                  } catch {
-                    alert('Network error while updating due dates.');
-                  }
-                }
+                setDueDateValue('');
+                setDueDateModalOpen(true);
               }}
               className="btn-multicolor px-5 py-2 rounded-full text-xs font-bold shadow-2xs cursor-pointer"
             >
@@ -839,30 +1015,18 @@ export default function CrmTasksPage() {
         {/* Table Action Bar */}
         <div className="p-3 bg-slate-50/70 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 flex-wrap">
-            <div className="flex items-center gap-1.5 text-xs text-slate-600">
-              <span>Show</span>
-              <select
-                value={pageSize}
-                onChange={(e) => setPageSize(Number(e.target.value))}
-                className="bg-white border border-slate-300 rounded px-2 py-1 text-xs font-semibold focus:outline-none"
-              >
-                <option value={10}>10</option>
-                <option value={25}>25</option>
-                <option value={50}>50</option>
-              </select>
-            </div>
-
-            <div className="flex items-center gap-1">
-              {['Copy', 'Excel', 'CSV', 'PDF', 'Print'].map((btn) => (
-                <button
-                  key={btn}
-                  onClick={() => alert(`${btn} export executed`)}
-                  className="px-2.5 py-1 text-[11px] font-semibold btn-multicolor rounded shadow-2xs"
-                >
-                  {btn}
-                </button>
-              ))}
-            </div>
+            <ListExportToolbar
+              dashboard="operations-tasks"
+              title="Operations — Task List"
+              columns={taskExportColumns}
+              pageSize={pageSize}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setCurrentPage(1);
+              }}
+              buttonClassName="px-2.5 py-1 text-[11px] font-semibold btn-multicolor rounded shadow-2xs"
+              loadRows={async () => filteredTasks}
+            />
           </div>
 
           <div className="flex items-center gap-2">
@@ -870,19 +1034,25 @@ export default function CrmTasksPage() {
               type="text"
               placeholder="Search Data..."
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+              onChange={(e) => {
+                setSearchTerm(e.target.value);
+                setCurrentPage(1);
+              }}
               className="text-xs bg-white border border-slate-300 rounded px-3 py-1 text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-[#003A66] w-48"
             />
           </div>
         </div>
 
         {/* Table Data */}
-        <div className="overflow-x-auto overflow-y-auto max-h-[calc(100vh-250px)] border border-slate-200 rounded-xl shadow-2xs">
+        <div
+          ref={tableScrollRef}
+          className="overflow-x-auto overflow-y-auto max-h-[calc(100vh-120px)] border border-slate-200 rounded-xl shadow-2xs"
+        >
           <table className="table-crm w-full text-left text-xs border-separate border-spacing-0">
             <thead className="sticky top-0 z-10">
               <tr className="bg-[#1E3A8A] text-white uppercase text-[11px] tracking-wider sticky top-0 z-10">
                 {!isOpsEmployee && (
-                  <th className="py-2.5 px-3 w-8 text-center">
+                  <th className="py-1.5 px-2.5 w-8 text-center">
                     <input
                       type="checkbox"
                       checked={selectedIds.size === tasks.length && tasks.length > 0}
@@ -893,30 +1063,30 @@ export default function CrmTasksPage() {
                 )}
                 {isOpsEmployee ? (
                   <>
-                    <th className="py-2.5 px-3 font-bold">Assign By</th>
-                    <th className="py-2.5 px-3 font-bold">Assign Date</th>
-                    <th className="py-2.5 px-3 font-bold">Added By</th>
-                    <th className="py-2.5 px-3 font-bold">Name</th>
-                    <th className="py-2.5 px-3 font-bold">Company Name</th>
-                    <th className="py-2.5 px-3 font-bold">Task</th>
-                    <th className="py-2.5 px-3 font-bold">Mobile</th>
-                    <th className="py-2.5 px-3 font-bold">Service</th>
-                    <th className="py-2.5 px-3 font-bold">Status</th>
-                    <th className="py-2.5 px-3 font-bold">Due Date</th>
+                    <th className="py-1.5 px-2.5 font-bold">Assign By</th>
+                    <th className="py-1.5 px-2.5 font-bold">Assign Date</th>
+                    <th className="py-1.5 px-2.5 font-bold">Added By</th>
+                    <th className="py-1.5 px-2.5 font-bold">Name</th>
+                    <th className="py-1.5 px-2.5 font-bold">Company Name</th>
+                    <th className="py-1.5 px-2.5 font-bold">Task</th>
+                    <th className="py-1.5 px-2.5 font-bold">Mobile</th>
+                    <th className="py-1.5 px-2.5 font-bold">Service</th>
+                    <th className="py-1.5 px-2.5 font-bold">Status</th>
+                    <th className="py-1.5 px-2.5 font-bold">Due Date</th>
                   </>
                 ) : (
                   <>
-                    <th className="py-2.5 px-3 font-bold">Task Name</th>
-                    <th className="py-2.5 px-3 font-bold">Customer Name</th>
-                    <th className="py-2.5 px-3 font-bold">Contact Number</th>
-                    <th className="py-2.5 px-3 font-bold">Company Name</th>
-                    <th className="py-2.5 px-3 font-bold">Service</th>
-                    <th className="py-2.5 px-3 font-bold">Assign To</th>
-                    <th className="py-2.5 px-3 font-bold">Added By</th>
-                    <th className="py-2.5 px-3 font-bold">Assign Date</th>
-                    <th className="py-2.5 px-3 font-bold">Due Date</th>
-                    <th className="py-2.5 px-3 font-bold">Status</th>
-                    <th className="py-2.5 px-3 font-bold text-center">Action</th>
+                    <th className="py-1.5 px-2.5 font-bold">Task Name</th>
+                    <th className="py-1.5 px-2.5 font-bold">Customer Name</th>
+                    <th className="py-1.5 px-2.5 font-bold">Contact Number</th>
+                    <th className="py-1.5 px-2.5 font-bold">Company Name</th>
+                    <th className="py-1.5 px-2.5 font-bold">Service</th>
+                    <th className="py-1.5 px-2.5 font-bold">Assign To</th>
+                    <th className="py-1.5 px-2.5 font-bold">Added By</th>
+                    <th className="py-1.5 px-2.5 font-bold">Assign Date</th>
+                    <th className="py-1.5 px-2.5 font-bold">Due Date</th>
+                    <th className="py-1.5 px-2.5 font-bold">Status</th>
+                    <th className="py-1.5 px-2.5 font-bold text-center">Action</th>
                   </>
                 )}
               </tr>
@@ -956,7 +1126,7 @@ export default function CrmTasksPage() {
                       }
                     >
                       {!isOpsEmployee && (
-                        <td className="py-2.5 px-3 text-center">
+                        <td className="py-1.5 px-2.5 text-center">
                           <input
                             type="checkbox"
                             checked={selectedIds.has(task.id)}
@@ -967,30 +1137,32 @@ export default function CrmTasksPage() {
                       )}
                       {isOpsEmployee ? (
                         <>
-                          <td className="py-2.5 px-3 text-slate-700 font-medium">
+                          <td className="py-1.5 px-2.5 text-slate-700 font-medium">
                             {task.assignBy}
                           </td>
-                          <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                          <td className="py-1.5 px-2.5 text-slate-600 whitespace-nowrap">
                             {task.assignDate ? task.assignDate.split('T')[0] : 'N/A'}
                           </td>
-                          <td className="py-2.5 px-3 text-slate-600">{task.addedBy}</td>
-                          <td className="py-2.5 px-3 text-slate-800 font-medium">
+                          <td className="py-1.5 px-2.5 text-slate-600">{task.addedBy}</td>
+                          <td className="py-1.5 px-2.5 text-slate-800 font-medium">
                             {task.customerName}
                           </td>
-                          <td className="py-2.5 px-3 text-slate-600">{task.companyName}</td>
-                          <td className="py-2.5 px-3">
+                          <td className="py-1.5 px-2.5 text-slate-600">{task.companyName}</td>
+                          <td className="py-1.5 px-2.5">
                             <div className="flex items-center gap-1.5">
                               <button
-                                onClick={() => {
-                                  if (expandedId === task.id) {
-                                    setExpandedId(null);
-                                  } else {
-                                    setExpandedId(task.id);
-                                    loadTableTimeline(task.id);
-                                  }
-                                }}
-                                className="w-4 h-4 rounded-full bg-emerald-100 text-emerald-700 hover:bg-emerald-200 flex items-center justify-center font-bold text-[11px]"
-                                title="Expand timeline"
+                                type="button"
+                                data-timeline-toggle={task.id}
+                                aria-expanded={expandedId === task.id}
+                                onClick={() => toggleTimeline(task.id)}
+                                className={`w-4 h-4 shrink-0 rounded-full flex items-center justify-center font-bold text-[11px] transition-colors ${
+                                  expandedId === task.id
+                                    ? 'bg-rose-100 text-rose-700 hover:bg-rose-200'
+                                    : 'bg-emerald-100 text-emerald-700 hover:bg-emerald-200'
+                                }`}
+                                title={
+                                  expandedId === task.id ? 'Minimize timeline' : 'Expand timeline'
+                                }
                               >
                                 {expandedId === task.id ? '-' : '+'}
                               </button>
@@ -1002,11 +1174,13 @@ export default function CrmTasksPage() {
                               </button>
                             </div>
                           </td>
-                          <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                          <td className="py-1.5 px-2.5 text-slate-700 whitespace-nowrap">
                             {task.phone || 'N/A'}
                           </td>
-                          <td className="py-2.5 px-3 text-slate-700 font-medium">{task.service}</td>
-                          <td className="py-2.5 px-3">
+                          <td className="py-1.5 px-2.5 text-slate-700 font-medium">
+                            {task.service}
+                          </td>
+                          <td className="py-1.5 px-2.5">
                             <span
                               title={
                                 task.status === 'completed'
@@ -1050,25 +1224,27 @@ export default function CrmTasksPage() {
                               {STATUS_SHORT_MAP[task.status] || 'Not Started'}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                          <td className="py-1.5 px-2.5 text-slate-600 whitespace-nowrap">
                             {task.dueDate ? task.dueDate.split('T')[0] : 'N/A'}
                           </td>
                         </>
                       ) : (
                         <>
-                          <td className="py-2.5 px-3">
+                          <td className="py-1.5 px-2.5">
                             <div className="flex items-center gap-1.5">
                               <button
-                                onClick={() => {
-                                  if (expandedId === task.id) {
-                                    setExpandedId(null);
-                                  } else {
-                                    setExpandedId(task.id);
-                                    loadTableTimeline(task.id);
-                                  }
-                                }}
-                                className="w-4 h-4 rounded-full bg-emerald-100 text-emerald-700 hover:bg-emerald-200 flex items-center justify-center font-bold text-[11px]"
-                                title="Expand timeline"
+                                type="button"
+                                data-timeline-toggle={task.id}
+                                aria-expanded={expandedId === task.id}
+                                onClick={() => toggleTimeline(task.id)}
+                                className={`w-4 h-4 shrink-0 rounded-full flex items-center justify-center font-bold text-[11px] transition-colors ${
+                                  expandedId === task.id
+                                    ? 'bg-rose-100 text-rose-700 hover:bg-rose-200'
+                                    : 'bg-emerald-100 text-emerald-700 hover:bg-emerald-200'
+                                }`}
+                                title={
+                                  expandedId === task.id ? 'Minimize timeline' : 'Expand timeline'
+                                }
                               >
                                 {expandedId === task.id ? '-' : '+'}
                               </button>
@@ -1080,16 +1256,18 @@ export default function CrmTasksPage() {
                               </button>
                             </div>
                           </td>
-                          <td className="py-2.5 px-3 text-slate-800 font-medium">
+                          <td className="py-1.5 px-2.5 text-slate-800 font-medium">
                             {task.customerName}
                           </td>
-                          <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                          <td className="py-1.5 px-2.5 text-slate-700 whitespace-nowrap">
                             {task.phone || 'N/A'}
                           </td>
-                          <td className="py-2.5 px-3 text-slate-600">{task.companyName}</td>
-                          <td className="py-2.5 px-3 text-slate-700 font-medium">{task.service}</td>
+                          <td className="py-1.5 px-2.5 text-slate-600">{task.companyName}</td>
+                          <td className="py-1.5 px-2.5 text-slate-700 font-medium">
+                            {task.service}
+                          </td>
                           {!isOpsEmployee && (
-                            <td className="py-2.5 px-3 font-medium">
+                            <td className="py-1.5 px-2.5 font-medium">
                               {task.assignTo === 'Un-Assign' ||
                               task.isAssign === 0 ||
                               !task.assignedToId ? (
@@ -1103,14 +1281,14 @@ export default function CrmTasksPage() {
                               )}
                             </td>
                           )}
-                          <td className="py-2.5 px-3 text-slate-600">{task.addedBy}</td>
-                          <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                          <td className="py-1.5 px-2.5 text-slate-600">{task.addedBy}</td>
+                          <td className="py-1.5 px-2.5 text-slate-600 whitespace-nowrap">
                             {task.assignDate ? task.assignDate.split('T')[0] : 'N/A'}
                           </td>
-                          <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                          <td className="py-1.5 px-2.5 text-slate-600 whitespace-nowrap">
                             {task.dueDate ? task.dueDate.split('T')[0] : 'N/A'}
                           </td>
-                          <td className="py-2.5 px-3">
+                          <td className="py-1.5 px-2.5">
                             <span
                               title={
                                 task.status === 'completed'
@@ -1155,7 +1333,7 @@ export default function CrmTasksPage() {
                             </span>
                           </td>
                           {!isOpsEmployee && (
-                            <td className="py-2.5 px-3 text-center">
+                            <td className="py-1.5 px-2.5 text-center">
                               <div className="flex items-center justify-center gap-1.5">
                                 <button
                                   onClick={() => {
@@ -1168,9 +1346,25 @@ export default function CrmTasksPage() {
                                   <Plus className="w-3.5 h-3.5" />
                                 </button>
                                 <button
-                                  onClick={() => {
-                                    if (confirm(`Delete task ${task.taskName}?`)) {
+                                  onClick={async () => {
+                                    if (!confirm(`Delete task ${task.taskName}?`)) return;
+                                    try {
+                                      const res = await fetch(
+                                        `${API_BASE}/v1/crm/tasks/${task.id}`,
+                                        {
+                                          method: 'DELETE',
+                                        }
+                                      );
+                                      const data = await res.json().catch(() => null);
+                                      if (!res.ok || data?.success === false) {
+                                        alert(
+                                          data?.message || data?.error || 'Failed to delete task'
+                                        );
+                                        return;
+                                      }
                                       setTasks((prev) => prev.filter((t) => t.id !== task.id));
+                                    } catch {
+                                      alert('Failed to delete task');
                                     }
                                   }}
                                   className="w-6 h-6 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center"
@@ -1188,82 +1382,230 @@ export default function CrmTasksPage() {
                     {/* --- Expandable Visual Stepper Timeline --- */}
                     {expandedId === task.id && (
                       <tr className="bg-[#FAF9F5]">
-                        <td colSpan={isOpsEmployee ? 10 : 12} className="p-5">
-                          <div className="bg-white rounded-2xl p-5 border border-[#EAE6DD] shadow-xs">
-                            <h4 className="text-xs font-bold text-[#1B365D] uppercase mb-4 flex items-center gap-2">
-                              <Clock className="w-4 h-4 text-emerald-600" />
-                              <span>Task Progress Timeline & Action Audit</span>
-                            </h4>
-
-                            {tableTlLoading[task.id] ? (
-                              <p className="text-xs text-slate-500 italic py-2">
-                                Loading timeline...
-                              </p>
-                            ) : !tableTimeline[task.id] || tableTimeline[task.id].length === 0 ? (
-                              <p className="text-xs text-slate-500 italic py-2">
-                                No timeline records yet.
-                              </p>
-                            ) : (
-                              <div className="relative flex items-start gap-12 overflow-x-auto py-4 px-2">
-                                {/* Continuous timeline connector bar centered on node */}
-                                <div className="absolute top-[68px] left-12 right-12 h-0.5 bg-blue-200 -z-0" />
-
-                                {tableTimeline[task.id].map((tl: any, idx: number) => (
-                                  <div
-                                    key={idx}
-                                    className="relative z-10 flex flex-col items-center text-center min-w-[160px]"
-                                  >
-                                    <p className="text-[11px] font-mono text-slate-600 font-semibold">
-                                      {tl.date} {tl.time}
-                                    </p>
-                                    {tl.work_seconds > 0 && (
-                                      <p className="text-[10px] text-slate-400">
-                                        {(() => {
-                                          const h = Math.floor(tl.work_seconds / 3600);
-                                          const m = Math.floor((tl.work_seconds % 3600) / 60);
-                                          const s = tl.work_seconds % 60;
-                                          return `Total: ${h > 0 ? `${h}h ` : ''}${m}m ${s}s`;
-                                        })()}
-                                      </p>
-                                    )}
-                                    <p className="text-[11px] font-bold text-slate-800 mt-0.5">
-                                      {tl.username || 'Unknown'}
-                                    </p>
-
-                                    {/* Step Node */}
-                                    <div className="w-5 h-5 rounded-full bg-blue-600 border-2 border-white shadow-xs my-2 flex items-center justify-center text-[9px] text-white font-bold" />
-
-                                    {/* Status Pill */}
-                                    <span
-                                      className={`inline-flex items-center whitespace-nowrap border text-[10px] font-semibold px-2.5 py-0.5 rounded-full ${
-                                        tl.status === 5
-                                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                          : tl.status === 2
-                                            ? 'bg-sky-50 text-sky-700 border-sky-200'
-                                            : tl.status === 3 || tl.status === 9
-                                              ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                              : tl.status === 4
-                                                ? 'bg-violet-50 text-violet-700 border-violet-200'
-                                                : tl.status === 6
-                                                  ? 'bg-cyan-50 text-cyan-700 border-cyan-200'
-                                                  : tl.status === 7
-                                                    ? 'bg-slate-100 text-slate-600 border-slate-200'
-                                                    : 'bg-rose-50 text-rose-700 border-rose-200'
-                                      }`}
-                                    >
-                                      {STATUS_LABELS_MAP[tl.status] || 'Unknown'}
+                        <td colSpan={isOpsEmployee ? 10 : 12} className="p-2">
+                          {/* w-0 min-w-full keeps colSpan from stretching table columns; sticky left-0 pins timeline within visible frame */}
+                          <div className="w-0 min-w-full overflow-x-clip">
+                            <div
+                              data-timeline-panel="true"
+                              className="sticky left-0 bg-white rounded-xl p-3 border border-[#EAE6DD] shadow-xs"
+                              style={
+                                tableViewportWidth > 0
+                                  ? {
+                                      width: `${Math.max(320, tableViewportWidth - 26)}px`,
+                                      maxWidth: '100%',
+                                    }
+                                  : undefined
+                              }
+                            >
+                              <div className="flex items-center justify-between gap-2 mb-2">
+                                <h4 className="text-[11px] font-bold text-[#1B365D] uppercase flex items-center gap-1.5">
+                                  <Clock className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                  <span>Task Progress Timeline & Action Audit</span>
+                                  {tableTimeline[task.id]?.length > 0 && (
+                                    <span className="text-[10px] font-semibold normal-case text-slate-400">
+                                      ({tableTimeline[task.id].length} — click any step to view /
+                                      edit)
                                     </span>
-
-                                    {/* Comment */}
-                                    {tl.work && (
-                                      <p className="text-xs font-bold text-slate-700 mt-2 max-w-[180px]">
-                                        {tl.work}
-                                      </p>
-                                    )}
-                                  </div>
-                                ))}
+                                  )}
+                                </h4>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedTl(null);
+                                    setExpandedId(null);
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500 hover:text-slate-800 px-2 py-0.5 rounded-md hover:bg-slate-100 transition-colors shrink-0"
+                                  title="Minimize timeline"
+                                >
+                                  <X className="w-3 h-3" />
+                                  <span>Minimize</span>
+                                </button>
                               </div>
-                            )}
+
+                              {tableTlLoading[task.id] ? (
+                                <p className="text-xs text-slate-500 italic py-2">
+                                  Loading timeline...
+                                </p>
+                              ) : !tableTimeline[task.id] || tableTimeline[task.id].length === 0 ? (
+                                <p className="text-xs text-slate-500 italic py-2">
+                                  No timeline records yet.
+                                </p>
+                              ) : (
+                                <>
+                                  <div className="overflow-x-auto pb-1">
+                                    <div className="relative inline-flex items-start gap-4 min-w-full px-1">
+                                      {/* Continuous timeline connector bar spanning all nodes */}
+                                      <div className="pointer-events-none absolute top-[48px] left-14 right-14 h-0.5 bg-blue-200" />
+
+                                      {tableTimeline[task.id].map((tl: any, idx: number) => {
+                                        const isSelected =
+                                          selectedTl?.taskId === task.id &&
+                                          Number(selectedTl?.entry?.id) === Number(tl.id);
+                                        return (
+                                          <button
+                                            key={tl.id || idx}
+                                            type="button"
+                                            onClick={() => openTimelineComment(task.id, tl)}
+                                            title="Click to view full comment & edit"
+                                            className={`relative z-10 flex flex-col items-center text-center w-[140px] shrink-0 rounded-xl p-1.5 transition-all cursor-pointer ${
+                                              isSelected
+                                                ? 'bg-blue-50/80 ring-2 ring-blue-500/40 shadow-2xs'
+                                                : 'hover:bg-slate-50'
+                                            }`}
+                                          >
+                                            <p className="text-[10px] leading-[14px] font-mono text-slate-500 font-medium whitespace-nowrap">
+                                              {tl.date} {tl.time}
+                                            </p>
+                                            <p
+                                              className="text-[11px] leading-[16px] font-bold text-slate-800 truncate w-full px-1"
+                                              title={tl.username || 'Unknown'}
+                                            >
+                                              {tl.username || 'Unknown'}
+                                            </p>
+
+                                            {/* Step Node */}
+                                            <div
+                                              className={`w-3.5 h-3.5 rounded-full border-2 border-white shadow-xs my-1.5 transition-transform ${
+                                                isSelected
+                                                  ? 'bg-emerald-600 scale-115'
+                                                  : 'bg-blue-600'
+                                              }`}
+                                            />
+
+                                            {/* Status Pill */}
+                                            <span
+                                              className={`inline-flex items-center whitespace-nowrap border text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                                                tl.status === 5
+                                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                                  : tl.status === 2
+                                                    ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                                    : tl.status === 3 || tl.status === 9
+                                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                                      : tl.status === 4
+                                                        ? 'bg-violet-50 text-violet-700 border-violet-200'
+                                                        : tl.status === 6
+                                                          ? 'bg-cyan-50 text-cyan-700 border-cyan-200'
+                                                          : tl.status === 7
+                                                            ? 'bg-slate-100 text-slate-600 border-slate-200'
+                                                            : 'bg-rose-50 text-rose-700 border-rose-200'
+                                              }`}
+                                            >
+                                              {STATUS_LABELS_MAP[tl.status] || 'Unknown'}
+                                            </span>
+
+                                            {tl.work_seconds > 0 && (
+                                              <p className="text-[9px] text-slate-400 mt-0.5">
+                                                {(() => {
+                                                  const h = Math.floor(tl.work_seconds / 3600);
+                                                  const m = Math.floor(
+                                                    (tl.work_seconds % 3600) / 60
+                                                  );
+                                                  const s = tl.work_seconds % 60;
+                                                  return `Total: ${h > 0 ? `${h}h ` : ''}${m}m ${s}s`;
+                                                })()}
+                                              </p>
+                                            )}
+
+                                            {/* Comment preview */}
+                                            <p
+                                              className="text-[11px] font-medium text-slate-700 mt-1 leading-snug line-clamp-3 break-words w-full"
+                                              title={tl.work || 'Click to add comment'}
+                                            >
+                                              {tl.work || 'No comment'}
+                                            </p>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+
+                                  {selectedTl?.taskId === task.id && selectedTl.entry && (
+                                    <div className="mt-3 rounded-xl border border-blue-200 bg-[#FAF9F5] p-3 space-y-2.5 text-left">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                          <Pencil className="w-3.5 h-3.5 text-[#1B365D]" />
+                                          <span className="font-bold text-[#1B365D]">
+                                            {selectedTl.entry.username || 'Unknown'}
+                                          </span>
+                                          <span className="font-mono text-slate-500">
+                                            {selectedTl.entry.date} {selectedTl.entry.time}
+                                          </span>
+                                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-white border border-slate-200 text-slate-700">
+                                            {STATUS_LABELS_MAP[selectedTl.entry.status] ||
+                                              'Unknown'}
+                                          </span>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setSelectedTl(null);
+                                            setTlEditFeedback(null);
+                                          }}
+                                          className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-200/60"
+                                        >
+                                          <X className="w-3 h-3" /> Close
+                                        </button>
+                                      </div>
+
+                                      <textarea
+                                        rows={3}
+                                        maxLength={500}
+                                        value={tlEditText}
+                                        onChange={(e) => setTlEditText(e.target.value)}
+                                        placeholder="Enter full timeline comment..."
+                                        className="w-full text-xs bg-white border border-slate-300 rounded-xl p-2.5 text-slate-800 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20 focus:border-[#1E3A8A]"
+                                      />
+
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex items-center gap-3 text-[11px]">
+                                          <span className="text-slate-400 font-mono">
+                                            {tlEditText.length}/500
+                                          </span>
+                                          {tlEditFeedback && (
+                                            <span
+                                              className={`font-semibold ${
+                                                tlEditFeedback.type === 'ok'
+                                                  ? 'text-emerald-700'
+                                                  : 'text-rose-600'
+                                              }`}
+                                            >
+                                              {tlEditFeedback.text}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setSelectedTl(null);
+                                              setTlEditFeedback(null);
+                                            }}
+                                            className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                                          >
+                                            Cancel
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={tlEditSaving}
+                                            onClick={saveTimelineComment}
+                                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#1E3A8A] text-white text-xs font-semibold hover:bg-[#1B365D] disabled:opacity-60 cursor-pointer"
+                                          >
+                                            {tlEditSaving ? (
+                                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                            ) : (
+                                              <Save className="w-3.5 h-3.5" />
+                                            )}
+                                            <span>
+                                              {tlEditSaving ? 'Saving...' : 'Save Comment'}
+                                            </span>
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                            </div>
                           </div>
                         </td>
                       </tr>
@@ -1278,7 +1620,7 @@ export default function CrmTasksPage() {
         {/* Pagination Bar */}
         <div className="p-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
           <span>
-            Showing {startIndex + 1} to {Math.min(endIndex, filteredTasks.length)} of{' '}
+            Showing {filteredTasks.length === 0 ? 0 : startIndex + 1} to {endIndex} of{' '}
             {filteredTasks.length} entries
           </span>
           <div className="flex items-center gap-1">
@@ -1706,6 +2048,58 @@ export default function CrmTasksPage() {
                   className="btn-multicolor w-full py-2.5 rounded-full text-xs font-bold shadow-xs cursor-pointer"
                 >
                   <span>Assign</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ─── CHANGE DUE DATE MODAL (calendar picker) ─── */}
+      {dueDateModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="rounded-3xl border border-[#EAE6DD] bg-white shadow-2xl overflow-hidden max-w-sm w-full animate-scale-in">
+            <div className="h-1 bg-multicolor" />
+            <div className="p-4 px-6 border-b border-[#EAE6DD] flex items-center justify-between bg-white">
+              <div className="flex items-center gap-2">
+                <div className="w-7 h-7 rounded-full bg-[#1B365D] text-white flex items-center justify-center">
+                  <CalendarDays className="w-3.5 h-3.5 text-white" />
+                </div>
+                <h3 className="font-extrabold text-sm text-[#1B365D]">
+                  Change Due Date ({selectedIds.size} task{selectedIds.size === 1 ? '' : 's'})
+                </h3>
+              </div>
+              <button
+                onClick={() => setDueDateModalOpen(false)}
+                className="w-7 h-7 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">Due Date</label>
+                <input
+                  type="date"
+                  value={dueDateValue}
+                  onChange={(e) => setDueDateValue(e.target.value)}
+                  autoFocus
+                  className="w-full bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#7C3AED]/20 focus:border-[#7C3AED]"
+                />
+              </div>
+              <div className="pt-2 flex gap-2">
+                <button
+                  onClick={() => setDueDateModalOpen(false)}
+                  className="flex-1 py-2.5 rounded-full text-xs font-bold border border-slate-200 text-slate-600 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleDueDateSave}
+                  disabled={dueDateSaving || !dueDateValue}
+                  className="btn-multicolor flex-1 py-2.5 rounded-full text-xs font-bold shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  <span>{dueDateSaving ? 'Saving...' : 'Update'}</span>
                 </button>
               </div>
             </div>

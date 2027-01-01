@@ -6,6 +6,9 @@ import { Plus, Phone, ChevronDown, X, User, Trash2 } from 'lucide-react';
 import { CrmModal } from '@/components/ui/crm-modal';
 import { API_BASE_URL } from '@/lib/api-base';
 import { hasUserPermission } from './permissions';
+import { ListExportToolbar } from './export/list-export-toolbar';
+import { fetchAllPages, standardCrmColumns } from './export/list-export';
+import * as XLSX from 'xlsx';
 
 interface Lead {
   id: number;
@@ -311,15 +314,104 @@ const STATUS_KPIS = [
   { id: 6, label: 'Not Connected', cBase: '#6366F1' },
   { id: 7, label: 'Negotiation', cBase: '#A855F7' },
   { id: 8, label: 'Prospected', cBase: '#059669' },
-  { id: 9, label: 'Cust. Followup', cBase: '#D97706' },
   { id: 10, label: 'Meetings', cBase: '#4F46E5' },
 ];
+
+const LEAD_STATUS_CODE_MAP: Record<string, number> = {
+  new: 0,
+  'not interested': 1,
+  'not intrested': 1,
+  notintrested: 1,
+  interested: 2,
+  intrested: 2,
+  quotation: 3,
+  hot: 4,
+  customer: 5,
+  won: 5,
+  'not connected': 6,
+  notconnected: 6,
+  negotiation: 7,
+  prospect: 8,
+  prospected: 8,
+  meetings: 10,
+};
+
+function resolveLeadStatusCode(status: string | number | null | undefined): number | null {
+  if (status === null || status === undefined || status === '') return null;
+  const raw = String(status).trim();
+  const key = raw.toLowerCase();
+  if (key in LEAD_STATUS_CODE_MAP) return LEAD_STATUS_CODE_MAP[key];
+  const n = Number(raw);
+  return !isNaN(n) && n >= 0 && n <= 10 ? n : null;
+}
 
 const FOLLOWUP_FILTERS = [
   { id: 'today', label: "Today's Followup", cBase: '#0EA5E9' },
   { id: 'tomorrow', label: "Tomorrow's Followup", cBase: '#3730A3' },
   { id: 'dayafter', label: 'Day After Tomorrow', cBase: '#312E81' },
 ];
+
+function mapApiLead(l: any, i: number): Lead {
+  return {
+    id: Number(l.id) || i + 1,
+    date: l.date?.split('T')[0] || '2026-09-04',
+    name: l.name || 'Client Lead',
+    contact: l.contact || '9876543210',
+    email: l.email || '',
+    state: l.state || 'Maharashtra',
+    city: l.city || 'Pune',
+    service: l.service || 'Business Registration',
+    addedBy: l.addedBy || l.source || 'ETaxwala',
+    isAssign: Boolean(l.isAssign),
+    leadScore:
+      l.leadScore ||
+      (l.lead_score != null && Number(l.lead_score) > 0 ? `${l.lead_score}%` : 'N/A'),
+    quotedPrice: l.quotedPrice
+      ? String(l.quotedPrice)
+      : l.quoted_price
+        ? `₹${Number(l.quoted_price).toLocaleString()}`
+        : 'N/A',
+    leadSource: l.source || 'ETaxwala',
+    fDate: l.followupDate || 'No Date',
+    assignTo: l.assignTo || 'Not Assigned',
+    assignDate: l.assignDate || l.date?.split('T')[0] || '',
+    status: l.status || l.lead_status_name || 'New',
+    note: l.note || '',
+    remarks: [],
+  };
+}
+
+function leadMatchesClientFilters(
+  lead: Lead,
+  detailsView: boolean,
+  statusDropdown: string
+): boolean {
+  if (detailsView && !lead.isAssign) return false;
+  if (statusDropdown && statusDropdown !== 'Status' && statusDropdown !== 'ALL') {
+    const targetCode = resolveLeadStatusCode(statusDropdown);
+    const leadCode = resolveLeadStatusCode(lead.status);
+    if (targetCode !== null && leadCode !== null) {
+      if (targetCode !== leadCode) return false;
+    } else {
+      const matchKpi = STATUS_KPIS.find((k) => String(k.id) === statusDropdown);
+      const targetLabel = matchKpi ? matchKpi.label.toLowerCase() : statusDropdown.toLowerCase();
+      const leadStat = (lead.status || '').toLowerCase();
+      if (!leadStat.includes(targetLabel) && String(lead.status) !== statusDropdown) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+const leadExportColumns = standardCrmColumns<Lead>({
+  customerName: (lead) => lead.name,
+  phone: (lead) => lead.contact,
+  taskOrService: (lead) => lead.service,
+  assignedTo: (lead) => lead.assignTo || '',
+  assignedBy: (lead) => lead.addedBy || '',
+  status: (lead) => lead.status || '',
+});
 
 export default function CrmLeadsPage() {
   const location = useLocation();
@@ -360,7 +452,7 @@ export default function CrmLeadsPage() {
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState(''); // debounced version for API
-  const [pageSize, setPageSize] = useState<number | 'all'>(50);
+  const [pageSize, setPageSize] = useState<number | 'all'>(10);
   const [currentPage, setCurrentPage] = useState(1);
   const [totalLeads, setTotalLeads] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
@@ -500,10 +592,30 @@ export default function CrmLeadsPage() {
   const [newLeadState, setNewLeadState] = useState('Maharashtra');
   const [newLeadCity, setNewLeadCity] = useState('');
   const [newLeadTargetBrand, setNewLeadTargetBrand] = useState('etaxwala');
+  const [newLeadAssignTo, setNewLeadAssignTo] = useState('');
   const [availableServices, setAvailableServices] = useState<
     { id: string | number; name: string }[]
   >([]);
   const [refetchTrigger, setRefetchTrigger] = useState(0);
+  const [fbImporting, setFbImporting] = useState(false);
+  const [fbQuestionsOpen, setFbQuestionsOpen] = useState(false);
+  const [fbQuestionsLoading, setFbQuestionsLoading] = useState(false);
+  const [fbQuestions, setFbQuestions] = useState<
+    { id: number; question: string; answer: string; field_name: string }[]
+  >([]);
+  // Client tab editable form + service options
+  const [clientForm, setClientForm] = useState({
+    name: '',
+    contact: '',
+    email: '',
+    service: '',
+    state: '',
+    city: '',
+  });
+  const [clientServiceOptions, setClientServiceOptions] = useState<{ id: string; name: string }[]>(
+    []
+  );
+  const [clientSaving, setClientSaving] = useState(false);
   // Manager-only: filter leads by a specific sales employee
   const [selectedEmployee, setSelectedEmployee] = useState<number | null>(null);
   const [salesEmployees, setSalesEmployees] = useState<{ id: number; name: string }[]>([]);
@@ -595,33 +707,7 @@ export default function CrmLeadsPage() {
       .then((res) => res.json())
       .then((data) => {
         if (data?.success && Array.isArray(data?.data)) {
-          const mapped: Lead[] = data.data.map((l: any, i: number) => ({
-            id: Number(l.id) || i + 1,
-            date: l.date?.split('T')[0] || '2026-09-04',
-            name: l.name || 'Client Lead',
-            contact: l.contact || '9876543210',
-            email: l.email || '',
-            state: l.state || 'Maharashtra',
-            city: l.city || 'Pune',
-            service: l.service || 'Business Registration',
-            addedBy: l.addedBy || l.source || 'ETaxwala',
-            isAssign: Boolean(l.isAssign),
-            leadScore:
-              l.leadScore ||
-              (l.lead_score != null && Number(l.lead_score) > 0 ? `${l.lead_score}%` : 'N/A'),
-            quotedPrice: l.quotedPrice
-              ? String(l.quotedPrice)
-              : l.quoted_price
-                ? `₹${Number(l.quoted_price).toLocaleString()}`
-                : 'N/A',
-            leadSource: l.source || 'ETaxwala',
-            fDate: l.followupDate || 'No Date',
-            assignTo: l.assignTo || 'Not Assigned',
-            assignDate: l.assignDate || l.date?.split('T')[0] || '',
-            status: l.status || l.lead_status_name || 'New',
-            note: l.note || '',
-            remarks: [],
-          }));
+          const mapped: Lead[] = data.data.map(mapApiLead);
           setLeads(mapped);
           const pg = data.pagination;
           if (pg?.total != null) setTotalLeads(Number(pg.total));
@@ -668,7 +754,7 @@ export default function CrmLeadsPage() {
         if (data?.success && data.counts) setKpiCounts(data.counts);
       })
       .catch(() => {});
-  }, [pinToOwnLeads, activeUserId, selectedEmployee]);
+  }, [pinToOwnLeads, activeUserId, selectedEmployee, refetchTrigger]);
 
   // Helper to parse staff names from remarks
   const parseRemarkItem = (r: any) => {
@@ -707,6 +793,95 @@ export default function CrmLeadsPage() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [detailsModalLead?.id]);
+
+  // Init client-tab form + load that brand's services when a lead is opened
+  useEffect(() => {
+    if (!detailsModalLead) return;
+    setClientForm({
+      name: detailsModalLead.name || '',
+      contact: detailsModalLead.contact || '',
+      email: detailsModalLead.email || '',
+      service: detailsModalLead.service || '',
+      state: detailsModalLead.state || '',
+      city: detailsModalLead.city || '',
+    });
+    const src = String(detailsModalLead.leadSource || '').toLowerCase();
+    const brand = src.includes('sahakar')
+      ? 'sahakar'
+      : src.includes('udyami') || src.includes('uddyomi')
+        ? 'udyamikisan'
+        : 'etaxwala';
+    fetch(`${API_BASE}/v1/crm/services?source=${brand}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.success && Array.isArray(d.data)) {
+          const opts = d.data
+            .map((s: any) => ({
+              id: String(s.service_id ?? s.id ?? ''),
+              name: String(s.service_name || s.name || ''),
+            }))
+            .filter((o: any) => o.id && o.name);
+          setClientServiceOptions(opts);
+          // If current service is a DB service name, select its id; else keep raw value
+          const cur = detailsModalLead.service || '';
+          const match = opts.find((o: any) => o.name === cur);
+          setClientForm((prev) => ({ ...prev, service: match ? match.id : cur }));
+        }
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailsModalLead?.id]);
+
+  const handleUpdateLeadDetails = async () => {
+    if (!detailsModalLead || clientSaving) return;
+    if (!clientForm.name.trim() || !clientForm.contact.trim()) {
+      alert('Name and Contact are required.');
+      return;
+    }
+    setClientSaving(true);
+    try {
+      const res = await fetch(`${API_BASE}/v1/crm/leads/${detailsModalLead.id}/details`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(staffToken ? { Authorization: `Bearer ${staffToken}` } : {}),
+        },
+        body: JSON.stringify({
+          name: clientForm.name.trim(),
+          contact: clientForm.contact.trim(),
+          email: clientForm.email.trim(),
+          service: clientForm.service,
+          state: clientForm.state.trim(),
+          city: clientForm.city.trim(),
+          lead_source: detailsModalLead.leadSource || 'etaxwala',
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        alert(data?.error || 'Failed to update lead details.');
+        return;
+      }
+      const serviceName =
+        clientServiceOptions.find((o) => o.id === clientForm.service)?.name || clientForm.service;
+      const updatedLead = {
+        ...detailsModalLead,
+        name: clientForm.name.trim(),
+        contact: clientForm.contact.trim(),
+        email: clientForm.email.trim(),
+        service: serviceName,
+        state: clientForm.state.trim(),
+        city: clientForm.city.trim(),
+      };
+      setDetailsModalLead(updatedLead);
+      setLeads((prev) => prev.map((l) => (l.id === updatedLead.id ? updatedLead : l)));
+      setRefetchTrigger((t) => t + 1);
+      alert('Lead details updated successfully!');
+    } catch {
+      alert('Failed to update lead details.');
+    } finally {
+      setClientSaving(false);
+    }
+  };
 
   // Load categories when convert modal opens
   useEffect(() => {
@@ -896,20 +1071,62 @@ export default function CrmLeadsPage() {
     setSelectedIds(next);
   };
 
-  const handleBulkAssign = async () => {
-    const empId = Number(assignStaffId);
-    const emp = salesEmployees.find((e) => e.id === empId);
-    if (!empId || selectedIds.size === 0) {
-      alert('Please select leads and choose a staff member to assign.');
-      return;
+  // Facebook Leads Import (old importFacebookLeads)
+  const handleImportFb = async () => {
+    setFbImporting(true);
+    try {
+      const res = await fetch(`${API_BASE}/v1/crm/facebook-import-leads`, {
+        headers: staffToken ? { Authorization: `Bearer ${staffToken}` } : {},
+      });
+      const data = await res.json();
+      if (data?.success) {
+        alert(data.message || `Inserted: ${data.inserted ?? 0}`);
+        setRefetchTrigger((t) => t + 1);
+      } else {
+        alert(data?.error || 'Facebook import failed.');
+      }
+    } catch {
+      alert('Failed to import Facebook leads.');
+    } finally {
+      setFbImporting(false);
     }
+  };
+
+  // Facebook custom questions for the open lead (old get-lead-facebook-questions)
+  const openFacebookQuestions = async () => {
+    if (!detailsModalLead?.id) return;
+    setFbQuestionsOpen(true);
+    setFbQuestionsLoading(true);
+    setFbQuestions([]);
+    try {
+      const res = await fetch(
+        `${API_BASE}/v1/crm/facebook-lead-questions?lead_id=${detailsModalLead.id}`,
+        { headers: staffToken ? { Authorization: `Bearer ${staffToken}` } : {} }
+      );
+      const data = await res.json();
+      if (data?.success) setFbQuestions(Array.isArray(data.data) ? data.data : []);
+    } catch {
+      setFbQuestions([]);
+    } finally {
+      setFbQuestionsLoading(false);
+    }
+  };
+
+  const assignLeadsTo = async (empId: number) => {
+    const emp = salesEmployees.find((e) => e.id === empId);
+    if (!empId || selectedIds.size === 0) return;
     const idsArray = Array.from(selectedIds);
     try {
-      await fetch(`${API_BASE}/v1/crm/leads/assign`, {
+      const res = await fetch(`${API_BASE}/v1/crm/leads/assign`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lead_ids: idsArray, assign_to_user_id: empId }),
       });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.success === false) {
+        alert(data?.error || 'Failed to save assignment in database.');
+        return;
+      }
       setLeads((prev) =>
         prev.map((l) =>
           selectedIds.has(l.id)
@@ -924,34 +1141,154 @@ export default function CrmLeadsPage() {
       );
       alert(`Assigned ${selectedIds.size} leads to ${emp?.name || 'staff'} and saved in database.`);
       setSelectedIds(new Set());
+      setAssignStaffId('');
     } catch {
       alert('Failed to save assignment in database.');
+    }
+  };
+
+  const handleBulkAssign = async () => {
+    const empId = Number(assignStaffId);
+    if (!empId || selectedIds.size === 0) {
+      alert('Please select leads and choose a staff member to assign.');
+      return;
+    }
+    await assignLeadsTo(empId);
+  };
+
+  // Bulk Add — Excel/CSV lead import (old CRM LeadsImport: name, contact, service, state, city)
+  const bulkFileRef = useRef<HTMLInputElement | null>(null);
+  const [bulkImporting, setBulkImporting] = useState(false);
+
+  const handleBulkFile = async (file: File) => {
+    setBulkImporting(true);
+    try {
+      const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const rows: any[] = XLSX.utils.sheet_to_json(ws, { defval: '' });
+      const norm = (r: any) => {
+        const get = (...keys: string[]) => {
+          for (const k of keys) {
+            const hit = Object.keys(r).find((rk) => rk.trim().toLowerCase() === k);
+            if (hit) return r[hit];
+          }
+          return '';
+        };
+        return {
+          name: String(get('name', 'lead name', 'customer name') || '').trim(),
+          contact: String(
+            get('contact', 'contacttt', 'phone', 'mobile', 'contact number') || ''
+          ).trim(),
+          service: String(get('service', 'services') || '').trim(),
+          state: String(get('state') || '').trim(),
+          city: String(get('city') || '').trim(),
+          email: String(get('email', 'e-mail') || '').trim(),
+          note: String(get('note', 'notes', 'source') || '').trim(),
+        };
+      };
+      const leads = rows.map(norm).filter((l) => l.name && l.contact);
+      if (!leads.length) {
+        alert(
+          'No valid rows found. Excel must have columns: name, contact (phone), service, state, city.'
+        );
+        return;
+      }
+      const brand = selectedSource && selectedSource !== 'ALL' ? selectedSource : 'etaxwala';
+      const res = await fetch(`${API_BASE}/v1/crm/leads/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ brand, leads }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.success === false) {
+        alert(data?.error || 'Import failed.');
+        return;
+      }
+      alert(
+        `Import done: ${data?.data?.inserted ?? 0} lead(s) added, ${data?.data?.skipped ?? 0} skipped (duplicate/invalid).`
+      );
+      setRefetchTrigger((t) => t + 1);
+    } catch (e: any) {
+      alert('Import failed: ' + (e?.message || 'could not read file'));
+    } finally {
+      setBulkImporting(false);
+      if (bulkFileRef.current) bulkFileRef.current.value = '';
     }
   };
 
   const handleAddRemark = async () => {
     if (!detailsModalLead) return;
 
-    if (editStatus === 'Customer') {
+    if (editStatus === 'Customer' || editStatus === 'Won') {
       openConvertCustomer(detailsModalLead);
       return;
     }
 
-    if (!editRemark.trim()) return;
+    const statusCode = resolveLeadStatusCode(editStatus);
+    if (statusCode === null) {
+      alert('Invalid status selected.');
+      return;
+    }
+
+    const trimmedRemark = editRemark.trim();
+    const statusChanged = resolveLeadStatusCode(detailsModalLead.status) !== statusCode;
+
+    if (!trimmedRemark && !statusChanged && !editQuotedPrice.trim()) {
+      alert('Please enter a remark note or change the lead status.');
+      return;
+    }
+
     try {
-      await fetch(`${API_BASE}/v1/crm/leads/${detailsModalLead.id}/remarks`, {
-        method: 'POST',
+      const statusRes = await fetch(`${API_BASE}/v1/crm/leads/${detailsModalLead.id}/status`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          remark: editRemark,
-          user_id: activeUserId,
-          user_name: activeStaffName,
-          lead_source: detailsModalLead.leadSource || 'etaxwala',
+          status: statusCode,
+          note: trimmedRemark || undefined,
+          source: detailsModalLead.leadSource || 'etaxwala',
         }),
       });
+      const statusData = await statusRes.json().catch(() => null);
+      if (!statusRes.ok || !statusData?.success) {
+        alert(statusData?.error || 'Failed to update lead status in database.');
+        return;
+      }
+
+      if (trimmedRemark) {
+        await fetch(`${API_BASE}/v1/crm/leads/${detailsModalLead.id}/remarks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            remark: trimmedRemark,
+            user_id: activeUserId,
+            user_name: activeStaffName,
+            lead_source: detailsModalLead.leadSource || 'etaxwala',
+            lead_status: statusCode,
+          }),
+        }).catch(() => {});
+
+        await fetch(`${API_BASE}/v1/crm/calls/log`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            lead_id: detailsModalLead.id,
+            caller_id: activeUserId,
+            status: statusCode,
+            remarks: trimmedRemark,
+          }),
+        }).catch(() => {});
+      }
 
       // Lead Score slider — same rule as old CRM
-      const SCORE_STATUSES = ['Interested', 'Negotiation', 'Quotation', 'Meetings', 'Hot'];
+      const SCORE_STATUSES = [
+        'Interested',
+        'Negotiation',
+        'Quotation',
+        'Meetings',
+        'Hot',
+        'Not Connected',
+        'Prospected',
+      ];
       let savedScore: string | null = null;
       let savedPrice: string | null = null;
       if (SCORE_STATUSES.includes(editStatus)) {
@@ -978,57 +1315,47 @@ export default function CrmLeadsPage() {
         }
       }
 
-      await fetch(`${API_BASE}/v1/crm/calls/log`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          lead_id: detailsModalLead.id,
-          status: editStatus === 'Won' ? 4 : 1,
-          remarks: editRemark,
-        }),
-      }).catch(() => {});
+      const resolvedStatusName = statusData?.status_name || editStatus;
+      const newEntry = trimmedRemark
+        ? {
+            staff: activeStaffName,
+            note: trimmedRemark,
+            date: new Date().toLocaleString(),
+            source: detailsModalLead.leadSource || 'etaxwala',
+          }
+        : null;
 
-      await fetch(`${API_BASE}/v1/crm/leads/${detailsModalLead.id}/status`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          status: editStatus === 'Won' ? 4 : 1,
-          note: editRemark,
-        }),
-      }).catch(() => {});
-
-      const newEntry = {
-        staff: activeStaffName,
-        note: editRemark,
-        date: new Date().toLocaleString(),
-        source: detailsModalLead.leadSource || 'etaxwala',
-      };
       setLeads((prev) =>
         prev.map((l) =>
           l.id === detailsModalLead.id
             ? {
                 ...l,
-                status: editStatus,
-                remarks: [newEntry, ...(l.remarks || [])],
+                status: resolvedStatusName,
+                remarks: newEntry ? [newEntry, ...(l.remarks || [])] : l.remarks,
                 leadScore: savedScore || l.leadScore,
                 quotedPrice: savedPrice || l.quotedPrice,
               }
             : l
         )
       );
-      if (detailsModalLead) {
-        setDetailsModalLead({
-          ...detailsModalLead,
-          status: editStatus,
-          remarks: [newEntry, ...(detailsModalLead.remarks || [])],
-          leadScore: savedScore || detailsModalLead.leadScore,
-          quotedPrice: savedPrice || detailsModalLead.quotedPrice,
-        });
-      }
+      setDetailsModalLead({
+        ...detailsModalLead,
+        status: resolvedStatusName,
+        remarks: newEntry
+          ? [newEntry, ...(detailsModalLead.remarks || [])]
+          : detailsModalLead.remarks,
+        leadScore: savedScore || detailsModalLead.leadScore,
+        quotedPrice: savedPrice || detailsModalLead.quotedPrice,
+      });
       setEditRemark('');
-      alert('Lead remark saved to database successfully!');
+      setRefetchTrigger((t) => t + 1);
+      alert(
+        trimmedRemark
+          ? 'Lead status & remark saved to database successfully!'
+          : 'Lead status updated in database successfully!'
+      );
     } catch {
-      alert('Failed to save remark to database.');
+      alert('Failed to update lead status in database.');
     }
   };
 
@@ -1061,6 +1388,7 @@ export default function CrmLeadsPage() {
         followupRemarks: [newFollowupEntry, ...(detailsModalLead.followupRemarks || [])],
       });
       setFollowupRemark('');
+      setRefetchTrigger((t) => t + 1);
       alert('Followup saved to database successfully!');
     } catch {
       alert('Failed to save followup in database.');
@@ -1346,11 +1674,23 @@ export default function CrmLeadsPage() {
       });
       const data = await res.json();
       if (data.success && data.data) {
+        // Manager can assign the new lead to an employee right away
+        if (newLeadAssignTo && data.data.id) {
+          await fetch(`${API_BASE}/v1/crm/leads/assign`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              lead_ids: [Number(data.data.id)],
+              assign_to_user_id: Number(newLeadAssignTo),
+            }),
+          }).catch(() => {});
+        }
         setAddLeadModalOpen(false);
         setNewLeadName('');
         setNewLeadContact('');
         setNewLeadEmail('');
         setNewLeadCity('');
+        setNewLeadAssignTo('');
         setRefetchTrigger((prev) => prev + 1);
 
         // Refresh counts
@@ -1376,18 +1716,9 @@ export default function CrmLeadsPage() {
     }
   };
 
-  const filteredLeads = leads.filter((l) => {
-    if (isDetailsView && !l.isAssign) return false;
-    if (statusDropdown && statusDropdown !== 'Status' && statusDropdown !== 'ALL') {
-      const matchKpi = STATUS_KPIS.find((k) => String(k.id) === statusDropdown);
-      const targetLabel = matchKpi ? matchKpi.label.toLowerCase() : statusDropdown.toLowerCase();
-      const leadStat = (l.status || '').toLowerCase();
-      if (!leadStat.includes(targetLabel) && String(l.status) !== statusDropdown) {
-        return false;
-      }
-    }
-    return true;
-  });
+  const filteredLeads = leads.filter((l) =>
+    leadMatchesClientFilters(l, isDetailsView, statusDropdown)
+  );
 
   return (
     <div className="space-y-4">
@@ -1558,13 +1889,11 @@ export default function CrmLeadsPage() {
                 <option value="Hot">Hot</option>
                 <option value="Interested">Interested</option>
                 <option value="Not Interested">Not Interested</option>
-                <option value="Follow Up">Follow Up</option>
                 <option value="Won">Won</option>
                 <option value="Lost">Lost</option>
                 <option value="Not Connected">Not Connected</option>
                 <option value="Negotiation">Negotiation</option>
                 <option value="Prospected">Prospected</option>
-                <option value="Cust. Followup">Cust. Followup</option>
                 <option value="Meetings">Meetings</option>
               </select>
               <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2 top-2.5 pointer-events-none z-2" />
@@ -1622,7 +1951,12 @@ export default function CrmLeadsPage() {
                 <div className="btn-multicolor relative shadow-2xs rounded-xl">
                   <select
                     value={assignStaffId}
-                    onChange={(e) => setAssignStaffId(e.target.value)}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setAssignStaffId(v);
+                      // Auto-assign as soon as an employee is picked (old CRM behaviour)
+                      if (v && selectedIds.size > 0) assignLeadsTo(Number(v));
+                    }}
                     className="bg-transparent text-slate-800 font-bold text-xs py-2 px-3 pr-7 focus:outline-none cursor-pointer appearance-none relative z-2"
                   >
                     <option value="">Assign Leads To</option>
@@ -1635,12 +1969,57 @@ export default function CrmLeadsPage() {
                   <ChevronDown className="w-3.5 h-3.5 text-slate-600 absolute right-2 top-2.5 pointer-events-none z-2" />
                 </div>
 
-                <button onClick={handleBulkAssign} className="btn-multicolor py-2 px-4 shadow-2xs">
-                  <span className="text-xs font-bold">Bulk Add</span>
+                <button
+                  onClick={handleBulkAssign}
+                  disabled={selectedIds.size === 0 || !assignStaffId}
+                  title={
+                    selectedIds.size === 0
+                      ? 'Select leads using checkboxes first'
+                      : !assignStaffId
+                        ? 'Choose an employee from "Assign Leads To" first'
+                        : `Assign ${selectedIds.size} lead(s)`
+                  }
+                  className="btn-multicolor py-2 px-4 shadow-2xs disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <span className="text-xs font-bold">
+                    Assign{selectedIds.size > 0 ? ` (${selectedIds.size})` : ''}
+                  </span>
+                </button>
+
+                {/* Bulk Add — Excel/CSV leads import (old CRM behaviour) */}
+                <input
+                  ref={bulkFileRef}
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleBulkFile(f);
+                  }}
+                />
+                <button
+                  onClick={() => bulkFileRef.current?.click()}
+                  disabled={bulkImporting}
+                  title="Import leads from Excel/CSV (columns: name, contact, service, state, city)"
+                  className="btn-multicolor py-2 px-4 shadow-2xs disabled:opacity-60"
+                >
+                  <span className="text-xs font-bold text-slate-800">
+                    {bulkImporting ? 'Importing...' : 'Bulk Add'}
+                  </span>
                 </button>
 
                 <button
-                  onClick={() => alert('Sample Excel download template initiated.')}
+                  onClick={() => {
+                    const csv =
+                      'name,contact,service,state,city,email\nRamesh Kumar,9876543210,GST Registration,Maharashtra,Pune,\nSunita Sharma,9812345678,ITR Filing,Maharashtra,Mumbai,';
+                    const blob = new Blob([csv], { type: 'text/csv' });
+                    const a = document.createElement('a');
+                    a.href = URL.createObjectURL(blob);
+                    a.download = 'leads-import-template.csv';
+                    a.click();
+                    URL.revokeObjectURL(a.href);
+                  }}
+                  title="Download Excel/CSV template for Bulk Add"
                   className="btn-multicolor py-2 px-4 shadow-2xs"
                   style={
                     {
@@ -1654,8 +2033,9 @@ export default function CrmLeadsPage() {
                 </button>
 
                 <button
-                  onClick={() => alert('Facebook Leads Sync API triggered.')}
-                  className="btn-multicolor py-2 px-4 shadow-2xs"
+                  onClick={handleImportFb}
+                  disabled={fbImporting}
+                  className="btn-multicolor py-2 px-4 shadow-2xs disabled:opacity-60"
                   style={
                     {
                       '--c-base': '#1E3A8A',
@@ -1664,7 +2044,9 @@ export default function CrmLeadsPage() {
                     } as React.CSSProperties
                   }
                 >
-                  <span className="text-xs font-bold text-slate-800">Import FB</span>
+                  <span className="text-xs font-bold text-slate-800">
+                    {fbImporting ? 'Importing...' : 'Import FB'}
+                  </span>
                 </button>
               </>
             )}
@@ -1686,40 +2068,62 @@ export default function CrmLeadsPage() {
         {/* Standard Export Toolbar (Show entries, Copy, Excel, CSV, PDF, Print, Search) */}
         <div className="p-3 bg-slate-50/70 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 flex-wrap">
-            <div className="flex items-center gap-1.5 text-xs text-slate-600">
-              <span>Show</span>
-              <select
-                value={pageSize}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  if (v === 'all') {
-                    setPageSize('all');
-                  } else {
-                    setPageSize(Number(v));
-                  }
-                  setCurrentPage(1);
-                }}
-                className="bg-white border border-slate-300 rounded px-2 py-1 text-xs font-semibold focus:outline-none"
-              >
-                <option value={10}>10</option>
-                <option value={25}>25</option>
-                <option value={50}>50</option>
-                <option value={100}>100</option>
-                <option value="all">All</option>
-              </select>
-            </div>
-
-            <div className="flex items-center gap-1">
-              {['Copy', 'Excel', 'CSV', 'PDF', 'Print'].map((b) => (
-                <button
-                  key={b}
-                  onClick={() => alert(`${b} action executed`)}
-                  className="px-2.5 py-1 text-[11px] font-semibold btn-multicolor rounded shadow-2xs transition-colors"
-                >
-                  {b}
-                </button>
-              ))}
-            </div>
+            <ListExportToolbar
+              dashboard="leads"
+              title="Leads"
+              columns={leadExportColumns}
+              pageSize={pageSize === 'all' ? -1 : Number(pageSize)}
+              onPageSizeChange={(size) => {
+                setPageSize(size < 0 ? 'all' : size);
+                setCurrentPage(1);
+              }}
+              buttonClassName="px-2.5 py-1 text-[11px] font-semibold btn-multicolor rounded shadow-2xs transition-colors"
+              loadRows={async () => {
+                const all = await fetchAllPages<Lead>({
+                  urlForPage: (page, limit) => {
+                    const params = new URLSearchParams();
+                    params.set('limit', String(limit));
+                    params.set('page', String(page));
+                    if (selectedSource && selectedSource !== 'ALL') {
+                      params.set('source', selectedSource);
+                    }
+                    if (activeFollowup) {
+                      params.set('followup', activeFollowup);
+                    } else if (activeStatusKpi !== null && activeStatusKpi !== 'all') {
+                      params.set('status', String(activeStatusKpi));
+                    }
+                    if (debouncedSearch) params.set('search', debouncedSearch);
+                    const effectiveAssignee =
+                      pinToOwnLeads && activeUserId && activeUserId > 1
+                        ? activeUserId
+                        : selectedEmployee;
+                    if (effectiveAssignee) {
+                      params.set('assigned_to', String(effectiveAssignee));
+                    }
+                    return `${API_BASE}/v1/crm/leads?${params.toString()}`;
+                  },
+                  readPage: (payload) => {
+                    const body = payload as {
+                      success?: boolean;
+                      data?: any[];
+                      pagination?: { total?: number };
+                      error?: string;
+                    };
+                    if (!body?.success || !Array.isArray(body.data)) {
+                      throw new Error(body?.error || 'Failed to load leads for export');
+                    }
+                    return {
+                      rows: body.data.map(mapApiLead),
+                      total:
+                        body.pagination?.total != null ? Number(body.pagination.total) : undefined,
+                    };
+                  },
+                });
+                return all.filter((lead) =>
+                  leadMatchesClientFilters(lead, isDetailsView, statusDropdown)
+                );
+              }}
+            />
           </div>
 
           <div className="flex items-center gap-2">
@@ -1740,13 +2144,13 @@ export default function CrmLeadsPage() {
         </div>
 
         {/* Table View */}
-        <div className="overflow-x-auto overflow-y-auto max-h-[calc(100vh-250px)] border border-slate-200 rounded-xl shadow-2xs">
+        <div className="overflow-x-auto overflow-y-auto max-h-[calc(100vh-120px)] border border-slate-200 rounded-xl shadow-2xs">
           <table className="table-crm w-full text-left text-xs border-separate border-spacing-0">
             <thead className="sticky top-0 z-10">
               <tr className="bg-[#1E3A8A] text-white uppercase text-[11px] tracking-wider sticky top-0 z-10">
                 {/* Checkbox column only visible for managers (for bulk assign) */}
                 {isManager && (
-                  <th className="py-2.5 px-3 w-8 text-center">
+                  <th className="py-1.5 px-2.5 w-8 text-center">
                     <input
                       type="checkbox"
                       checked={selectedIds.size === leads.length && leads.length > 0}
@@ -1756,19 +2160,19 @@ export default function CrmLeadsPage() {
                   </th>
                 )}
                 <th className="py-2.5 px-2 w-8 text-center">#</th>
-                <th className="py-2.5 px-3 font-bold">Name</th>
-                <th className="py-2.5 px-3 font-bold">Lead Score</th>
-                <th className="py-2.5 px-3 font-bold">Lead Source</th>
-                <th className="py-2.5 px-3 font-bold">F Date</th>
-                <th className="py-2.5 px-3 font-bold">Contact</th>
-                <th className="py-2.5 px-3 font-bold">State</th>
-                <th className="py-2.5 px-3 font-bold">City</th>
-                <th className="py-2.5 px-3 font-bold">Service</th>
-                <th className="py-2.5 px-3 font-bold">Added By</th>
-                {isManager && <th className="py-2.5 px-3 font-bold">Assign To</th>}
-                <th className="py-2.5 px-3 font-bold">Assign Date</th>
-                <th className="py-2.5 px-3 font-bold">Status</th>
-                {canDeleteLeads && <th className="py-2.5 px-3 font-bold text-center">Action</th>}
+                <th className="py-1.5 px-2.5 font-bold">Name</th>
+                <th className="py-1.5 px-2.5 font-bold">Lead Score</th>
+                <th className="py-1.5 px-2.5 font-bold">Lead Source</th>
+                <th className="py-1.5 px-2.5 font-bold">F Date</th>
+                <th className="py-1.5 px-2.5 font-bold">Contact</th>
+                <th className="py-1.5 px-2.5 font-bold">State</th>
+                <th className="py-1.5 px-2.5 font-bold">City</th>
+                <th className="py-1.5 px-2.5 font-bold">Service</th>
+                <th className="py-1.5 px-2.5 font-bold">Added By</th>
+                {isManager && <th className="py-1.5 px-2.5 font-bold">Assign To</th>}
+                <th className="py-1.5 px-2.5 font-bold">Assign Date</th>
+                <th className="py-1.5 px-2.5 font-bold">Status</th>
+                {canDeleteLeads && <th className="py-1.5 px-2.5 font-bold text-center">Action</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -1782,7 +2186,7 @@ export default function CrmLeadsPage() {
                   }
                 >
                   {isManager && (
-                    <td className="py-2.5 px-3 text-center">
+                    <td className="py-1.5 px-2.5 text-center">
                       <input
                         type="checkbox"
                         checked={selectedIds.has(item.id)}
@@ -1804,7 +2208,7 @@ export default function CrmLeadsPage() {
                   </td>
 
                   {/* Column 2: Name */}
-                  <td className="py-2.5 px-3 font-medium text-slate-900">
+                  <td className="py-1.5 px-2.5 font-medium text-slate-900">
                     <button
                       onClick={() => {
                         setDetailsModalLead(item);
@@ -1817,12 +2221,12 @@ export default function CrmLeadsPage() {
                   </td>
 
                   {/* Column 3: Lead Score */}
-                  <td className="py-2.5 px-3 text-slate-600 font-semibold">
+                  <td className="py-1.5 px-2.5 text-slate-600 font-semibold">
                     {item.leadScore || 'N/A'}
                   </td>
 
                   {/* Column 4: Lead Source */}
-                  <td className="py-2.5 px-3">
+                  <td className="py-1.5 px-2.5">
                     <span
                       className={`inline-flex items-center whitespace-nowrap border text-[10px] font-semibold px-2 py-0.5 rounded-full ${
                         item.leadSource?.toLowerCase().includes('udyami')
@@ -1841,28 +2245,28 @@ export default function CrmLeadsPage() {
                   </td>
 
                   {/* Column 5: F Date */}
-                  <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                  <td className="py-1.5 px-2.5 text-slate-600 whitespace-nowrap">
                     {item.fDate || 'No Date'}
                   </td>
 
                   {/* Column 6: Contact */}
-                  <td className="py-2.5 px-3 font-mono text-slate-700">{item.contact}</td>
+                  <td className="py-1.5 px-2.5 font-mono text-slate-700">{item.contact}</td>
 
                   {/* Column 7: State */}
-                  <td className="py-2.5 px-3 text-slate-600">{item.state}</td>
+                  <td className="py-1.5 px-2.5 text-slate-600">{item.state}</td>
 
                   {/* Column 8: City */}
-                  <td className="py-2.5 px-3 text-slate-600">{item.city}</td>
+                  <td className="py-1.5 px-2.5 text-slate-600">{item.city}</td>
 
                   {/* Column 9: Service */}
-                  <td className="py-2.5 px-3 text-slate-700 font-medium">{item.service}</td>
+                  <td className="py-1.5 px-2.5 text-slate-700 font-medium">{item.service}</td>
 
                   {/* Column 10: Added By */}
-                  <td className="py-2.5 px-3 text-slate-600">{item.addedBy || 'N/A'}</td>
+                  <td className="py-1.5 px-2.5 text-slate-600">{item.addedBy || 'N/A'}</td>
 
                   {/* Column 11: Assign To (Manager view) */}
                   {isManager && (
-                    <td className="py-2.5 px-3">
+                    <td className="py-1.5 px-2.5">
                       {item.assignTo === 'Not Assigned' ? (
                         <span className="text-red-600 font-bold">{item.assignTo}</span>
                       ) : (
@@ -1872,12 +2276,12 @@ export default function CrmLeadsPage() {
                   )}
 
                   {/* Column 12: Assign Date */}
-                  <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                  <td className="py-1.5 px-2.5 text-slate-600 whitespace-nowrap">
                     {item.assignDate || 'N/A'}
                   </td>
 
                   {/* Column 13: Status */}
-                  <td className="py-2.5 px-3">
+                  <td className="py-1.5 px-2.5">
                     {(() => {
                       const st = (item.status || '').toLowerCase();
                       const cls =
@@ -1888,11 +2292,13 @@ export default function CrmLeadsPage() {
                               st.includes('invalid') ||
                               st.includes('reject')
                             ? 'bg-rose-50 text-rose-700 border-rose-200'
-                            : st.includes('follow') || st.includes('pend') || st.includes('hold')
-                              ? 'bg-amber-50 text-amber-800 border-amber-200'
-                              : st.includes('quot') || st.includes('invoic')
-                                ? 'bg-violet-50 text-violet-700 border-violet-200'
-                                : 'bg-sky-50 text-sky-700 border-sky-200';
+                            : st.includes('hot')
+                              ? 'bg-orange-50 text-orange-700 border-orange-200'
+                              : st.includes('follow') || st.includes('pend') || st.includes('hold')
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : st.includes('quot') || st.includes('invoic')
+                                  ? 'bg-violet-50 text-violet-700 border-violet-200'
+                                  : 'bg-sky-50 text-sky-700 border-sky-200';
                       return (
                         <span
                           className={`inline-flex items-center whitespace-nowrap border text-[10px] font-semibold px-2.5 py-0.5 rounded-full ${cls}`}
@@ -1903,7 +2309,7 @@ export default function CrmLeadsPage() {
                     })()}
                   </td>
                   {canDeleteLeads && (
-                    <td className="py-2.5 px-3 text-center">
+                    <td className="py-1.5 px-2.5 text-center">
                       <button
                         onClick={() => {
                           setDeleteError('');
@@ -2078,6 +2484,15 @@ export default function CrmLeadsPage() {
                     ? `₹ ${Number(detailsModalLead.quotedPrice).toLocaleString('en-IN')}`
                     : '₹ Add Price'}
                 </button>
+                {/* Facebook Questions & Answers (old "?" button) */}
+                <button
+                  type="button"
+                  onClick={openFacebookQuestions}
+                  className="w-7 h-7 rounded-full bg-[#A40032] hover:bg-[#8a0028] text-white text-xs font-bold flex items-center justify-center"
+                  title="Facebook Questions & Answers"
+                >
+                  ?
+                </button>
                 <button
                   onClick={() => setDetailsModalLead(null)}
                   className="w-7 h-7 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-400 hover:text-slate-700 transition-colors"
@@ -2127,7 +2542,8 @@ export default function CrmLeadsPage() {
                       </label>
                       <input
                         type="text"
-                        defaultValue={detailsModalLead.name}
+                        value={clientForm.name}
+                        onChange={(e) => setClientForm((p) => ({ ...p, name: e.target.value }))}
                         className="w-full text-xs bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 focus:bg-white focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all"
                       />
                     </div>
@@ -2137,7 +2553,8 @@ export default function CrmLeadsPage() {
                       </label>
                       <input
                         type="text"
-                        defaultValue={detailsModalLead.contact}
+                        value={clientForm.contact}
+                        onChange={(e) => setClientForm((p) => ({ ...p, contact: e.target.value }))}
                         className="w-full text-xs bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 font-mono focus:bg-white focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all"
                       />
                     </div>
@@ -2150,7 +2567,8 @@ export default function CrmLeadsPage() {
                       </label>
                       <input
                         type="email"
-                        defaultValue={detailsModalLead.email || 'NA@gmail.com'}
+                        value={clientForm.email}
+                        onChange={(e) => setClientForm((p) => ({ ...p, email: e.target.value }))}
                         className="w-full text-xs bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 focus:bg-white focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all"
                       />
                     </div>
@@ -2159,17 +2577,20 @@ export default function CrmLeadsPage() {
                         Selected Service
                       </label>
                       <select
-                        defaultValue={detailsModalLead.service}
+                        value={clientForm.service}
+                        onChange={(e) => setClientForm((p) => ({ ...p, service: e.target.value }))}
                         className="w-full text-xs bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 focus:bg-white focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all font-semibold"
                       >
-                        <option value={detailsModalLead.service}>{detailsModalLead.service}</option>
-                        <option value="Producer Company Registration">
-                          Producer Company Registration
-                        </option>
-                        <option value="Multistate Registration">Multistate Registration</option>
-                        <option value="Microfinance Company (Section 8)">
-                          Microfinance Company (Section 8)
-                        </option>
+                        {/* Current service if it's custom text not in the services table */}
+                        {clientForm.service &&
+                          !clientServiceOptions.some((o) => o.id === clientForm.service) && (
+                            <option value={clientForm.service}>{clientForm.service}</option>
+                          )}
+                        {clientServiceOptions.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
                       </select>
                     </div>
                   </div>
@@ -2181,7 +2602,8 @@ export default function CrmLeadsPage() {
                       </label>
                       <input
                         type="text"
-                        defaultValue={detailsModalLead.state}
+                        value={clientForm.state}
+                        onChange={(e) => setClientForm((p) => ({ ...p, state: e.target.value }))}
                         className="w-full text-xs bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 focus:bg-white focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all"
                       />
                     </div>
@@ -2191,7 +2613,8 @@ export default function CrmLeadsPage() {
                       </label>
                       <input
                         type="text"
-                        defaultValue={detailsModalLead.city}
+                        value={clientForm.city}
+                        onChange={(e) => setClientForm((p) => ({ ...p, city: e.target.value }))}
                         className="w-full text-xs bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 focus:bg-white focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all"
                       />
                     </div>
@@ -2213,8 +2636,9 @@ export default function CrmLeadsPage() {
                       <span>Cancel</span>
                     </button>
                     <button
-                      onClick={() => alert('Lead details updated.')}
-                      className="btn-multicolor py-1.5 px-4 rounded-full text-xs font-bold shadow-xs cursor-pointer"
+                      onClick={handleUpdateLeadDetails}
+                      disabled={clientSaving}
+                      className="btn-multicolor py-1.5 px-4 rounded-full text-xs font-bold shadow-xs cursor-pointer disabled:opacity-60"
                       style={
                         {
                           '--c-base': '#1B365D',
@@ -2223,7 +2647,7 @@ export default function CrmLeadsPage() {
                         } as React.CSSProperties
                       }
                     >
-                      <span>Update Lead</span>
+                      <span>{clientSaving ? 'Updating...' : 'Update Lead'}</span>
                     </button>
 
                     <button
@@ -2283,9 +2707,11 @@ export default function CrmLeadsPage() {
                       className="w-full text-xs bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 font-semibold focus:bg-white focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all"
                     >
                       {![
+                        'New',
                         'Interested',
                         'Not Interested',
                         'Prospect',
+                        'Prospected',
                         'Hot',
                         'Quotation',
                         'Meetings',
@@ -2293,9 +2719,10 @@ export default function CrmLeadsPage() {
                         'Not Connected',
                         'Negotiation',
                       ].includes(editStatus) && <option value={editStatus}>{editStatus}</option>}
+                      <option value="New">New</option>
                       <option value="Interested">Interested</option>
                       <option value="Not Interested">Not Interested</option>
-                      <option value="Prospect">Prospect</option>
+                      <option value="Prospected">Prospected</option>
                       <option value="Hot">Hot</option>
                       <option value="Quotation">Quotation</option>
                       <option value="Meetings">Meetings</option>
@@ -2305,10 +2732,16 @@ export default function CrmLeadsPage() {
                     </select>
                   </div>
 
-                  {/* Lead Score slider — same statuses as old CRM */}
-                  {['Interested', 'Negotiation', 'Quotation', 'Meetings', 'Hot'].includes(
-                    editStatus
-                  ) && (
+                  {/* Lead Score slider — shown for engaged + early statuses */}
+                  {[
+                    'Interested',
+                    'Negotiation',
+                    'Quotation',
+                    'Meetings',
+                    'Hot',
+                    'Not Connected',
+                    'Prospected',
+                  ].includes(editStatus) && (
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                         Lead Score:{' '}
@@ -2394,7 +2827,9 @@ export default function CrmLeadsPage() {
                       }
                     >
                       <span>
-                        {editStatus === 'Customer' ? '🎉 Convert to Customer' : 'Add Remark'}
+                        {editStatus === 'Customer'
+                          ? '🎉 Convert to Customer'
+                          : 'Save Status & Remark'}
                       </span>
                     </button>
                   </div>
@@ -3101,6 +3536,25 @@ export default function CrmLeadsPage() {
                   )}
                 </select>
               </div>
+              {isManager && (
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Assign To (Employee)
+                  </label>
+                  <select
+                    value={newLeadAssignTo}
+                    onChange={(e) => setNewLeadAssignTo(e.target.value)}
+                    className="w-full text-xs bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 font-semibold focus:bg-white focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all"
+                  >
+                    <option value="">Not Assigned</option>
+                    {salesEmployees.map((emp) => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-700 mb-1">
@@ -3907,6 +4361,55 @@ export default function CrmLeadsPage() {
           </div>
         </div>
       </CrmModal>
+
+      {/* Facebook Questions & Answers Modal (old facebookQuestionsModal) */}
+      {fbQuestionsOpen && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setFbQuestionsOpen(false)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-2xl w-full overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="px-5 py-3.5 flex items-center justify-between"
+              style={{ backgroundColor: 'rgb(164, 0, 50)' }}
+            >
+              <h3 className="text-sm font-bold text-white">Facebook Questions &amp; Answers</h3>
+              <button
+                onClick={() => setFbQuestionsOpen(false)}
+                className="w-8 h-8 rounded-lg hover:bg-white/20 flex items-center justify-center text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 max-h-[60vh] overflow-y-auto">
+              {fbQuestionsLoading ? (
+                <p className="text-xs text-slate-400 text-center py-6">Loading Questions...</p>
+              ) : fbQuestions.length === 0 ? (
+                <div className="text-xs text-slate-500 bg-sky-50 border border-sky-200 rounded-xl px-4 py-3">
+                  No Facebook questions found for this lead.
+                </div>
+              ) : (
+                fbQuestions.map((q, i) => (
+                  <div
+                    key={q.id || i}
+                    className="mb-3 bg-white border border-slate-200 rounded-xl shadow-sm p-4"
+                  >
+                    <div className="text-sm text-slate-800 leading-relaxed mb-2">
+                      <strong>Q{i + 1}.</strong> {q.question}
+                    </div>
+                    <div className="bg-slate-50 border-l-4 border-[#A40032] rounded-r-lg px-3 py-2 text-xs text-slate-700">
+                      <strong>Answer:</strong> {q.answer || 'NA'}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

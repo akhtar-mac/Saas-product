@@ -6,8 +6,10 @@ import {
   documentRecord,
   earlyLeaveMinutes,
   geofenceDecision,
+  exitDateBeforeJoining,
   holidaySchema,
   hrProfileSchema,
+  selfProfileSchema,
   isValidShiftStart,
   lateMinutes,
   leaveApplySchema,
@@ -17,6 +19,7 @@ import {
   monthRange,
   parseWeeklyOffs,
   resolveStatus,
+  SELF_FIELDS,
   shiftEndFor,
   shiftStartOptions,
   summarize,
@@ -209,6 +212,28 @@ describe('input validation', () => {
       true
     );
     expect(hrProfileSchema.safeParse({ employee_code: 'DV 01' }).success).toBe(false);
+  });
+  it('accepts an optional exit date, including future notice-period dates', () => {
+    expect(hrProfileSchema.safeParse({ exit_date: '2026-12-31' }).success).toBe(true);
+    expect(hrProfileSchema.safeParse({ exit_date: '2027-03-15' }).success).toBe(true);
+    expect(hrProfileSchema.safeParse({ exit_date: null }).success).toBe(true);
+    expect(hrProfileSchema.safeParse({ exit_date: '' }).success).toBe(true);
+    expect(hrProfileSchema.safeParse({ exit_date: '31-12-2026' }).success).toBe(false);
+  });
+  it('does not let staff change joining or exit dates on their own profile', () => {
+    expect(selfProfileSchema.safeParse({ joining_date: '2026-01-01' }).success).toBe(true);
+    expect(selfProfileSchema.parse({ joining_date: '2026-01-01', exit_date: '2026-06-01' })).toEqual(
+      {}
+    );
+    expect(SELF_FIELDS).not.toContain('joining_date');
+    expect(SELF_FIELDS).not.toContain('exit_date');
+  });
+  it('rejects an exit date earlier than the joining date', () => {
+    expect(exitDateBeforeJoining('2026-04-01', '2026-03-31')).toBe(true);
+    expect(exitDateBeforeJoining('2026-04-01', '2026-04-01')).toBe(false);
+    expect(exitDateBeforeJoining('2026-04-01', '2027-01-15')).toBe(false);
+    expect(exitDateBeforeJoining(null, '2026-04-01')).toBe(false);
+    expect(exitDateBeforeJoining('2026-04-01', null)).toBe(false);
   });
 });
 

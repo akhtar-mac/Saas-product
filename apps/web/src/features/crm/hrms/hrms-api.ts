@@ -4,7 +4,14 @@
  */
 import { useEffect, useState } from 'react';
 import { API_BASE_URL } from '@/lib/api-base';
-export { api, download, fmtIST, todayIST, ApiError } from '../access/access-api';
+export {
+  api,
+  canSeeLastLoginColumn,
+  download,
+  fmtIST,
+  todayIST,
+  ApiError,
+} from '../access/access-api';
 
 export type UserSource = 'users' | 'staff_users';
 export type AttendanceStatus =
@@ -27,6 +34,7 @@ export interface StaffProfile {
   work_location: string | null;
   employment_type: string | null;
   joining_date: string | null;
+  exit_date: string | null;
   shift_start: string | null;
   shift_end: string | null;
   shift_locked: boolean;
@@ -49,6 +57,7 @@ export interface StaffProfile {
   about: string | null;
   id_card_status: string;
   has_hr_profile: boolean;
+  last_login_at?: string | null;
   updated_at: string | null;
 }
 
@@ -182,9 +191,13 @@ export const initials = (name: string) =>
 export const LEAVE_LABEL: Record<string, string> = {
   CL: 'Casual Leave',
   SL: 'Sick Leave',
-  EL: 'Earned Leave',
+  EL: 'Earned / Privilege Leave',
+  COMP_OFF: 'Compensatory Off',
+  BL: 'Bereavement Leave',
+  ML: 'Maternity Leave',
+  PL: 'Paternity Leave',
+  RH: 'Restricted Holiday',
   LWP: 'Leave Without Pay',
-  COMP_OFF: 'Comp Off',
   OTHER: 'Other',
 };
 export const EMPLOYMENT_TYPES: Record<string, string> = {
@@ -274,7 +287,6 @@ export const MARKABLE: AttendanceStatus[] = [
   'present',
   'late',
   'half_day',
-  'wfh',
   'absent',
   'leave',
   'holiday',
@@ -286,7 +298,7 @@ const photoCache = new Map<string, Promise<string | null>>();
 export function photoUrl(name: string | null | undefined, source?: string | null) {
   if (!name) return null;
   if (source === 'url' || /^https?:\/\//.test(name)) return name;
-  return `${API_BASE_URL}/v1/crm/profile/photo/${encodeURIComponent(name)}`;
+  return `${API_BASE_URL}/v1/crm/profile/photo?name=${encodeURIComponent(name)}`;
 }
 export function useStaffPhoto(name: string | null | undefined, source?: string | null) {
   const [src, setSrc] = useState<string | null>(null);

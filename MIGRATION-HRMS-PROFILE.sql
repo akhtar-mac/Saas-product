@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS `staff_profiles` (
   `work_location`              VARCHAR(120) NULL,
   `employment_type`            VARCHAR(20)  NULL COMMENT 'full_time, part_time, intern, contract, partner',
   `joining_date`               DATE         NULL,
+  `exit_date`                  DATE         NULL COMMENT 'optional last working day; does not change account status',
   `reporting_manager_source`   ENUM('users','staff_users') NULL,
   `reporting_manager_id`       BIGINT(20)   NULL,
   `shift_start`                TIME         NULL COMMENT '08:30..10:30 IST',

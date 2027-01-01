@@ -12,6 +12,7 @@ import {
   bulkMarkSchema,
   ddmmyyyy,
   eachDate,
+  exitDateBeforeJoining,
   holidaySchema,
   hrProfileSchema,
   isISODate,
@@ -34,6 +35,7 @@ import {
   attendanceOne,
   holidaysBetween,
   hrmsTables,
+  isFranchisePartner,
   leavesQuery,
   loadOne,
   loadStaff,
@@ -43,6 +45,7 @@ import {
   upsertProfile,
   writeAttendance,
 } from './hrms-data.js';
+import { hasColumn } from '../rbac/schema-features.js';
 import { audit, h, HttpError, Me, meOf, requirePerm, tablesMissing } from './hrms-http.js';
 import {
   leaveUsedByType,
@@ -68,7 +71,9 @@ import {
   saveShift,
   setLeaveAllocation,
 } from './hrms-suite.js';
+import { redactLastLogin } from '../rbac/last-login-policy.js';
 import { saveStaffPhoto, staffPhotoUpload } from './staff-photos.js';
+import { afterLeaveReviewed } from './ess.routes.js';
 
 const router = Router();
 router.use(verifyJWT);
@@ -113,6 +118,7 @@ function filterStaff(staff: StaffRow[], q: any) {
     .toLowerCase();
   return staff.filter(
     (s) =>
+      !isFranchisePartner(s) &&
       (!dept || (s.department || 'Other') === dept) &&
       (!search ||
         s.name.toLowerCase().includes(search) ||
@@ -202,6 +208,12 @@ async function applyMark(input: MarkInput, me: Me) {
   const late = timed ? lateMinutes(staff.shift_start, inT, staff.late_grace_minutes) : null;
   const resolved = resolveStatus(input.status, late);
   const before = await attendanceOne(who, input.date);
+  if (input.status === 'wfh' && before?.status !== 'wfh') {
+    throw new HttpError(
+      400,
+      'Work From Home is no longer available. Choose another attendance status.'
+    );
+  }
   const after = {
     status: resolved.status,
     leave_type: ['leave', 'half_day'].includes(resolved.status) ? input.leave_type || null : null,
@@ -503,6 +515,12 @@ router.post(
       oldState: { status: 'pending' },
       newState: { status: 'approved', remark, attendance_marked: marked, attendance_kept: skipped },
     });
+    await afterLeaveReviewed(who, {
+      id,
+      approved: true,
+      leave_type: l.leave_type,
+      remark,
+    });
     res.json({ success: true, data: { id, attendance_marked: marked, attendance_kept: skipped } });
   })
 );
@@ -547,6 +565,10 @@ router.post(
       oldState: { status: 'pending' },
       newState: { status: 'rejected', remark },
     });
+    await afterLeaveReviewed(
+      { source: l.user_source, id: l.user_id },
+      { id, approved: false, leave_type: l.leave_type, remark }
+    );
     res.json({ success: true });
   })
 );
@@ -675,7 +697,7 @@ router.post(
     await needTable('attendance', 'Marking attendance');
     const id = Number(req.params.id);
     const hol = await holidayById(id);
-    const staff = await loadStaff();
+    const staff = (await loadStaff()).filter((s) => !isFranchisePartner(s));
     const existing = new Set(
       (await attendanceFor(hol.holiday_date, hol.holiday_date)).map(
         (r) => `${r.user_source}:${r.user_id}`
@@ -708,11 +730,14 @@ router.post(
 router.get(
   '/employees',
   h(async (req, res) => {
-    await need(req, 'hr:employees_manage', 'hr:attendance_view');
+    const me = await need(req, 'hr:employees_manage', 'hr:attendance_view');
     const staff = filterStaff(
       await loadStaff({ includeInactive: req.query.inactive === '1' }),
       req.query
-    );
+    ).map((row) => ({
+      ...row,
+      last_login_at: redactLastLogin(me.ctx.profile, row.role_id, row.last_login_at),
+    }));
     res.json({ success: true, data: staff, tables_ready: (await hrmsTables()).profiles });
   })
 );
@@ -720,7 +745,7 @@ router.get(
 router.get(
   '/employees/:source/:id',
   h(async (req, res) => {
-    await need(req, 'hr:employees_manage', 'hr:attendance_view');
+    const me = await need(req, 'hr:employees_manage', 'hr:attendance_view');
     const who = targetOf(req);
     const row = await loadOne(who);
     if (!row) throw new HttpError(404, 'Staff member not found.');
@@ -729,7 +754,10 @@ router.get(
     res.json({
       success: true,
       data: {
-        profile: row,
+        profile: {
+          ...row,
+          last_login_at: redactLastLogin(me.ctx.profile, row.role_id, row.last_login_at),
+        },
         attendance: await monthCalendar(row, month),
         leaves: await leavesQuery({ who }),
         used_by_type: await leaveUsedByType(who, year),
@@ -754,6 +782,24 @@ router.patch(
     if (!row) throw new HttpError(404, 'Staff member not found.');
     guardTarget(me, row);
     const b = hrProfileSchema.parse(req.body ?? {});
+    const exitDateReady = await hasColumn('staff_profiles', 'exit_date');
+    if (b.exit_date) {
+      if (!exitDateReady) {
+        throw new HttpError(
+          503,
+          'Date of exit is not switched on yet: the exit date column has not been added to the database.',
+          'HR_EXIT_DATE_MISSING'
+        );
+      }
+    } else if (!exitDateReady) {
+      delete (b as { exit_date?: unknown }).exit_date;
+    }
+    const nextJoining =
+      b.joining_date !== undefined ? (b.joining_date ? b.joining_date : null) : row.joining_date;
+    const nextExit = b.exit_date !== undefined ? (b.exit_date ? b.exit_date : null) : row.exit_date;
+    if (exitDateBeforeJoining(nextJoining, nextExit)) {
+      throw new HttpError(400, 'Date of exit cannot be earlier than the joining date.');
+    }
     const changes: Record<string, unknown> = {};
     const before: Record<string, unknown> = {};
     const cur: any = row;

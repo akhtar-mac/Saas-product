@@ -1,9 +1,12 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useLocation } from 'react-router-dom';
 import { useAuthStore } from '@/store/auth-store';
 import { RoleType } from '@etaxwala/types';
 import { API_BASE_URL } from '@/lib/api-base';
 import { accessListHas, isServerAccessList } from './permissions';
+import { ListExportToolbar } from './export/list-export-toolbar';
+import { fetchAllPages, standardCrmColumns } from './export/list-export';
 import EmiServicePricePanel, {
   type ServicePricePayload,
 } from './components/emi-service-price-panel';
@@ -51,7 +54,20 @@ interface CustomerItem {
   paid: number;
   unpaid: number;
   dueDate: string;
+  emiType?: number;
+  emiSecond?: number;
+  emiDueDate?: string;
+  emiDueDate2?: string;
 }
+
+const customerExportColumns = standardCrmColumns<CustomerItem>({
+  customerName: (row) => row.name,
+  phone: (row) => row.mobile,
+  taskOrService: (row) => row.service,
+  assignedTo: () => '',
+  assignedBy: (row) => row.addedBy,
+  status: () => '',
+});
 
 // DB category type
 interface CategoryItem {
@@ -182,6 +198,7 @@ export default function CrmAccountsPage() {
   const [pageSize, setPageSize] = useState(10);
   const [currentPage, setCurrentPage] = useState(1);
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   // Dynamic categories & services from DB
@@ -221,7 +238,7 @@ export default function CrmAccountsPage() {
         if (data?.success && Array.isArray(data?.data)) {
           // API already returns mapped data with orderId, use it directly
           setCustomers(data.data);
-          if (data.total) setTotalCount(data.total);
+          if (data.total !== undefined) setTotalCount(Number(data.total));
         }
       })
       .catch((err) => console.error('Failed to fetch customers', err))
@@ -244,16 +261,25 @@ export default function CrmAccountsPage() {
     fetchCustomers();
   }, [fetchCustomers]);
 
-  // Close action dropdown on outside click
+  // Close action dropdown on outside click / scroll / resize
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      const t = e.target as HTMLElement;
+      if (t.closest('[data-row-menu-btn]')) return;
+      if (menuRef.current && !menuRef.current.contains(t)) {
         setActiveMenuId(null);
       }
     };
+    const handleScroll = () => setActiveMenuId(null);
     if (activeMenuId) {
       document.addEventListener('mousedown', handleClickOutside);
-      return () => document.removeEventListener('mousedown', handleClickOutside);
+      window.addEventListener('scroll', handleScroll, true);
+      window.addEventListener('resize', handleScroll);
+      return () => {
+        document.removeEventListener('mousedown', handleClickOutside);
+        window.removeEventListener('scroll', handleScroll, true);
+        window.removeEventListener('resize', handleScroll);
+      };
     }
   }, [activeMenuId]);
 
@@ -590,7 +616,7 @@ export default function CrmAccountsPage() {
           body: JSON.stringify({ customerMobile: value }),
         });
         const checkData = await checkRes.json();
-        if (checkData.error) {
+        if (checkData.exists) {
           setMobileValid(false);
         } else {
           setMobileValid(true);
@@ -611,7 +637,29 @@ export default function CrmAccountsPage() {
       alert('Please enter customer mobile number');
       return;
     }
-    if (mobileValid === false) {
+    const normalizedAddMobile = addMobile.replace(/\D/g, '');
+    if (normalizedAddMobile.length === 10) {
+      try {
+        const checkRes = await fetch(`${API_BASE}/v1/crm/customers/check-mobile`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ customerMobile: normalizedAddMobile }),
+        });
+        const checkData = await checkRes.json();
+        if (checkData.exists) {
+          setMobileValid(false);
+          alert('Mobile number already exists. Please use a different number.');
+          return;
+        }
+        setMobileValid(true);
+      } catch {
+        // If check fails, fall back to the live-validation flag
+        if (mobileValid === false) {
+          alert('Mobile number already exists. Please use a different number.');
+          return;
+        }
+      }
+    } else if (mobileValid === false) {
       alert('Mobile number already exists. Please use a different number.');
       return;
     }
@@ -707,6 +755,16 @@ export default function CrmAccountsPage() {
     const matchType = cpTypeFilter === 0 || c.cp_type === cpTypeFilter;
     return matchType;
   });
+  const listTotal = totalCount || customers.length;
+  const showingAllCustomers = pageSize < 0;
+  const customerTotalPages = showingAllCustomers
+    ? 1
+    : Math.max(1, Math.ceil(listTotal / Math.max(pageSize, 1)));
+  const customerRangeStart =
+    listTotal === 0 ? 0 : showingAllCustomers ? 1 : (currentPage - 1) * pageSize + 1;
+  const customerRangeEnd = showingAllCustomers
+    ? listTotal
+    : Math.min(currentPage * pageSize, listTotal);
 
   // Staff users list for assigning tasks (same source as tasks page)
   const [staffUsers, setStaffUsers] = useState<any[]>([]);
@@ -854,6 +912,7 @@ export default function CrmAccountsPage() {
     new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
   );
   const [createCustComment, setCreateCustComment] = useState('');
+  const [createCustScreenshot, setCreateCustScreenshot] = useState<File | null>(null);
 
   // 5. Delete Order Confirmation Modal State (Action: Delete Order)
   const [isDeleteConfirmOpen, setIsDeleteConfirmOpen] = useState(false);
@@ -1007,6 +1066,69 @@ export default function CrmAccountsPage() {
     setIsAddOrderOpen(true);
   };
 
+  // Prefill the service/package dropdowns of the Create Customer modal from the
+  // order's existing package (combo_packages.cp_id) so the user only edits numbers.
+  const prefillCreateCustomerService = async (item: CustomerItem) => {
+    const orderTotal = Number(item.total) || 0;
+    try {
+      // Custom package (cp_type = 5): fetch combo package and pre-select its services
+      if (Number(item.cp_type) === 5 && item.packageId) {
+        const r = await fetch(`${API_BASE}/v1/crm/combo-package/${item.packageId}`, {
+          headers: staffToken ? { Authorization: `Bearer ${staffToken}` } : {},
+        });
+        const d = await r.json();
+        const cp = d?.data;
+        if (cp) {
+          setCreateCustIsCustom(true);
+          const ids = String(cp.service_id || '')
+            .split(',')
+            .map((n: string) => Number(n.trim()))
+            .filter((n: number) => !isNaN(n) && n > 0);
+          setCreateCustCustomServiceIds(ids);
+          setCreateCustCustomPkgName(item.service || 'Custom Package');
+          setCreateCustPrice(orderTotal);
+          return;
+        }
+      }
+
+      // Normal package: resolve category from the service, then match by cp_id
+      const svc = allDbServices.find((s) => Number(s.service_id) === Number(item.serviceId));
+      const catId = Number(svc?.category_id) || Number(dbCategories[0]?.category_id) || 0;
+      if (!catId) {
+        setCreateCustPrice(orderTotal);
+        return;
+      }
+      setCreateCustCatId(catId);
+      const res = await fetch(`${API_BASE}/v1/crm/services-by-category/${catId}`, {
+        headers: staffToken ? { Authorization: `Bearer ${staffToken}` } : {},
+      });
+      const data = await res.json();
+      const list = (Array.isArray(data?.data) ? data.data : []).map((s: ServiceItem) => ({
+        ...s,
+        cp_id: s.cp_id !== undefined ? Number(s.cp_id) : undefined,
+        service_id: Number(s.service_id),
+        cp_type: s.cp_type !== undefined ? Number(s.cp_type) : undefined,
+        cp_discount: s.cp_discount !== undefined ? Number(s.cp_discount) : undefined,
+        service_price: Number(s.service_price),
+        effective_price: s.effective_price !== undefined ? Number(s.effective_price) : undefined,
+      }));
+      setDbServicesByCategory(list);
+      const match =
+        list.find(
+          (s: ServiceItem) => item.packageId && Number(s.cp_id) === Number(item.packageId)
+        ) || list.find((s: ServiceItem) => Number(s.service_id) === Number(item.serviceId));
+      if (match) {
+        setCreateCustCpId(Number(match.cp_id ?? 0));
+        setCreateCustServId(Number(match.service_id));
+        setCreateCustCpType(Number(match.cp_type) || 0);
+      }
+      // Keep the order's actual charged total — avoids re-applying old coupons
+      setCreateCustPrice(orderTotal || Number(match?.effective_price ?? match?.service_price) || 0);
+    } catch {
+      setCreateCustPrice(orderTotal);
+    }
+  };
+
   const openCreateCustomer = (item: CustomerItem) => {
     setActiveCustomer(item);
     setCreateCustName(item.name);
@@ -1016,16 +1138,29 @@ export default function CrmAccountsPage() {
     setCreateCustMobile(item.mobile);
     setCreateCustState(item.state);
     setCreateCustCity(item.city === '—' ? '' : item.city);
-    setCreateCustPrice(item.total || 1999);
     setCreateCustCoupon('');
     setCreateCustDiscount(0);
     setCreateCustCouponMsg(null);
-    const firstCat = dbCategories[0];
-    if (firstCat) {
-      setCreateCustCatId(firstCat.category_id);
-      fetchServicesForCategory(firstCat.category_id);
-    }
+    setCreateCustIsCustom(false);
+    setCreateCustCustomPkgName('');
+    setCreateCustCustomServiceIds([]);
+    setCreateCustServId(0);
+    setCreateCustCpId(0);
+    setCreateCustCpType(0);
+    setCreateCustScreenshot(null);
+    // Prefill payment details from the order's existing EMI record
+    const emiType = Number(item.emiType) || 1;
+    setCreateCustPaymentMode(String(emiType));
+    setCreateCustPaidAmount(Number(item.paid) || 0);
+    const netTotal = Number(item.total) || 0;
+    const unpaid = Number(item.unpaid) || Math.max(netTotal - (Number(item.paid) || 0), 0);
+    setCreateCustEmi1(unpaid);
+    setCreateCustEmi2(emiType === 3 ? Number(item.emiSecond) || Math.round(unpaid / 2) : 0);
+    setCreateCustDueDate1(item.emiDueDate || '');
+    setCreateCustDueDate2(item.emiDueDate2 || '');
+    setCreateCustComment('');
     setIsCreateCustomerOpen(true);
+    prefillCreateCustomerService(item);
   };
 
   const openEditSubCustomer = (item: CustomerItem) => {
@@ -1077,6 +1212,7 @@ export default function CrmAccountsPage() {
           total_amount: Number(editTotal),
           paid_amount: Number(editPaid),
           unpaid_amount: Number(editUnpaid),
+          order_id: activeCustomer.orderId || undefined,
         }),
       });
       const data = await res.json();
@@ -1085,7 +1221,7 @@ export default function CrmAccountsPage() {
         setIsUpdateCustomerOpen(false);
         fetchCustomers();
       } else {
-        alert(data.message || 'Failed to update customer');
+        alert(data.message || data.error || 'Failed to update customer');
       }
     } catch (err) {
       alert('Network error updating customer');
@@ -1188,33 +1324,44 @@ export default function CrmAccountsPage() {
     try {
       const selectedServ = dbServicesByCategory.find((s) => s.service_id === createCustServId);
       const servName = selectedServ?.service_name || activeCustomer.service || 'General Advisory';
-      const netTotal = Math.max(
-        (selectedServ?.service_price || createCustPrice) - createCustDiscount,
-        0
+
+      const netPayable = Math.max(createCustPrice - createCustDiscount, 0);
+      const paidAmt =
+        createCustPaymentMode === '1' ? netPayable : Number(createCustPaidAmount) || 0;
+      const emi1Amt = Math.max(netPayable - paidAmt, 0);
+      const emi2Amt = createCustPaymentMode === '3' ? createCustEmi2 || Math.round(emi1Amt / 2) : 0;
+
+      const fd = new FormData();
+      fd.append('staff_user_id', String(staffUser?.id ?? ''));
+      fd.append('old_customer_id', String(activeCustomer.id));
+      fd.append('order_id', String(activeCustomer.orderId || ''));
+      fd.append('customer_name', createCustName.trim());
+      fd.append('customer_businessName', createCustBusiness.trim());
+      fd.append('sub_customer_name', createCustSubCustomer.trim());
+      fd.append('customer_email', createCustEmail.trim());
+      fd.append('customer_mobile', createCustMobile.trim());
+      fd.append('customer_state', createCustState);
+      fd.append('customer_city', createCustCity);
+      fd.append('customer_service', servName);
+      fd.append('customer_service_id', String(createCustServId || 1));
+      fd.append('customer_total_service_price', String(netPayable));
+      fd.append('apply_coupon', createCustCoupon.trim());
+      fd.append('customer_payment_mode', createCustPaymentMode || '1');
+      fd.append('customer_paid_amount', String(paidAmt));
+      fd.append('customer_unpaid_amount', String(emi1Amt));
+      fd.append('customer_unpaid_amount2', String(emi2Amt));
+      fd.append('customer_due_date', createCustDueDate1 || '');
+      fd.append(
+        'customer_due_date2',
+        createCustPaymentMode === '3' ? createCustDueDate2 || '' : ''
       );
+      fd.append('customer_comment', createCustComment || '');
+      if (createCustScreenshot) fd.append('payment_screenshot', createCustScreenshot);
 
       const res = await fetch(`${API_BASE}/v1/crm/customers/create-from-order`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(staffToken ? { Authorization: `Bearer ${staffToken}` } : {}),
-        },
-        body: JSON.stringify({
-          staff_user_id: staffUser?.id ?? undefined,
-          old_customer_id: activeCustomer.id,
-          order_id: activeCustomer.orderId || null,
-          customer_name: createCustName.trim(),
-          customer_businessName: createCustBusiness.trim(),
-          sub_customer_name: createCustSubCustomer.trim(),
-          customer_email: createCustEmail.trim(),
-          customer_mobile: createCustMobile.trim(),
-          customer_state: createCustState,
-          customer_city: createCustCity,
-          customer_service: servName,
-          customer_service_id: createCustServId || 1,
-          customer_total_service_price: netTotal,
-          apply_coupon: createCustCoupon.trim(),
-        }),
+        headers: staffToken ? { Authorization: `Bearer ${staffToken}` } : {},
+        body: fd,
       });
       const data = await res.json();
       if (data.success) {
@@ -1494,33 +1641,41 @@ export default function CrmAccountsPage() {
         {/* Export Toolbar */}
         <div className="p-3 bg-slate-50/70 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 flex-wrap">
-            <div className="flex items-center gap-1.5 text-xs text-slate-600">
-              <span>Show</span>
-              <select
-                value={pageSize}
-                onChange={(e) => setPageSize(Number(e.target.value))}
-                className="bg-white border border-slate-300 rounded px-2 py-1 text-xs font-semibold focus:outline-none"
-              >
-                <option value={10}>10</option>
-                <option value={25}>25</option>
-                <option value={50}>50</option>
-                <option value={100}>100</option>
-                <option value={500}>500</option>
-                <option value={-1}>All ({totalCount || 1421})</option>
-              </select>
-            </div>
-
-            <div className="flex items-center gap-1">
-              {['Copy', 'Excel', 'CSV', 'PDF', 'Print'].map((btn) => (
-                <button
-                  key={btn}
-                  onClick={() => alert(`${btn} export executed`)}
-                  className="px-2.5 py-1 text-[11px] font-semibold bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded shadow-2xs"
-                >
-                  {btn}
-                </button>
-              ))}
-            </div>
+            <ListExportToolbar
+              dashboard="operations-customers"
+              title="Operations — Customer List"
+              columns={customerExportColumns}
+              pageSize={pageSize}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setCurrentPage(1);
+              }}
+              loadRows={async () => {
+                const searchParam = debouncedSearchTerm
+                  ? `&search=${encodeURIComponent(debouncedSearchTerm)}`
+                  : '';
+                const all = await fetchAllPages<CustomerItem>({
+                  urlForPage: (page, limit) =>
+                    `${API_BASE}/v1/crm/customers?limit=${limit}&page=${page}${searchParam}`,
+                  readPage: (payload) => {
+                    const body = payload as {
+                      success?: boolean;
+                      data?: CustomerItem[];
+                      total?: number;
+                      error?: string;
+                    };
+                    if (!body?.success || !Array.isArray(body.data)) {
+                      throw new Error(body?.error || 'Failed to load customers for export');
+                    }
+                    return {
+                      rows: body.data,
+                      total: Number(body.total ?? body.data.length),
+                    };
+                  },
+                });
+                return all.filter((row) => cpTypeFilter === 0 || row.cp_type === cpTypeFilter);
+              }}
+            />
           </div>
 
           <div className="flex items-center gap-2">
@@ -1542,14 +1697,17 @@ export default function CrmAccountsPage() {
               type="text"
               placeholder="Search Data..."
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+              onChange={(e) => {
+                setSearchTerm(e.target.value);
+                setCurrentPage(1);
+              }}
               className="text-xs bg-white border border-slate-300 rounded px-3 py-1 text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-[#003A66] w-48"
             />
           </div>
         </div>
 
         {/* Customers Table */}
-        <div className="overflow-x-auto border border-slate-200 rounded-xl shadow-2xs">
+        <div className="overflow-x-auto border border-slate-200 rounded-xl shadow-2xs min-h-[320px]">
           <table className="w-full text-left text-xs border-separate border-spacing-0">
             <thead className="sticky top-0 z-10">
               <tr className="bg-[#1E3A8A] text-white uppercase text-[11px] tracking-wider sticky top-0 z-10">
@@ -1652,11 +1810,23 @@ export default function CrmAccountsPage() {
                     </td>
                     <td className="py-2.5 px-3 text-center relative">
                       <button
-                        onClick={() => {
+                        data-row-menu-btn
+                        onClick={(e) => {
                           const uniqueId = item.orderId
                             ? `${item.id}-${item.orderId}`
                             : `${item.id}`;
-                          setActiveMenuId(activeMenuId === uniqueId ? null : uniqueId);
+                          if (activeMenuId === uniqueId) {
+                            setActiveMenuId(null);
+                            return;
+                          }
+                          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                          const menuH = 360;
+                          const up = rect.bottom + menuH + 8 > window.innerHeight;
+                          setMenuPos({
+                            top: up ? Math.max(8, rect.top - menuH - 4) : rect.bottom + 4,
+                            left: Math.max(8, Math.min(rect.right - 224, window.innerWidth - 232)),
+                          });
+                          setActiveMenuId(uniqueId);
                         }}
                         className="p-1 hover:bg-slate-200 rounded text-slate-600"
                       >
@@ -1667,130 +1837,134 @@ export default function CrmAccountsPage() {
                       {(() => {
                         const uniqueId = item.orderId ? `${item.id}-${item.orderId}` : `${item.id}`;
                         return activeMenuId === uniqueId;
-                      })() && (
-                        <div
-                          ref={menuRef}
-                          className={`absolute right-0 z-50 w-52 bg-white rounded-lg shadow-lg border border-slate-200 py-1 text-left text-xs max-h-[70vh] overflow-y-auto ${idx >= 2 && idx === filtered.length - 1 ? 'bottom-6' : 'top-6'}`}
-                        >
-                          {/* 0. Timeline & Service Price (Work Timeline + EMI Breakdown + Direct Chat) */}
-                          <button
-                            onClick={() => {
-                              openCustomerDetails(item, 'timeline');
-                              setActiveMenuId(null);
-                            }}
-                            className="w-full px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold flex items-center gap-2 cursor-pointer"
+                      })() &&
+                        menuPos &&
+                        createPortal(
+                          <div
+                            ref={menuRef}
+                            style={{ top: menuPos.top, left: menuPos.left }}
+                            className="fixed z-[100] w-56 bg-white rounded-lg shadow-lg border border-slate-200 py-1 text-left text-xs"
                           >
-                            <History className="w-3.5 h-3.5 text-sky-600" />
-                            Timeline & Service Price
-                          </button>
-                          <button
-                            onClick={() => {
-                              openCustomerDetails(item, 'price');
-                              setActiveMenuId(null);
-                            }}
-                            className="w-full px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold flex items-center gap-2 cursor-pointer"
-                          >
-                            <IndianRupee className="w-3.5 h-3.5 text-emerald-600" />
-                            Service Price & Collect EMI
-                          </button>
-
-                          {/* 1. Manage Tasks (AddWorkEffort) */}
-                          {!isSalesEmployeeView && (
+                            {/* 0. Timeline & Service Price (Work Timeline + EMI Breakdown + Direct Chat) */}
                             <button
                               onClick={() => {
-                                openManageTasks(item);
+                                openCustomerDetails(item, 'timeline');
+                                setActiveMenuId(null);
+                              }}
+                              className="w-full px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold flex items-center gap-2 cursor-pointer"
+                            >
+                              <History className="w-3.5 h-3.5 text-sky-600" />
+                              Timeline & Service Price
+                            </button>
+                            <button
+                              onClick={() => {
+                                openCustomerDetails(item, 'price');
+                                setActiveMenuId(null);
+                              }}
+                              className="w-full px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold flex items-center gap-2 cursor-pointer"
+                            >
+                              <IndianRupee className="w-3.5 h-3.5 text-emerald-600" />
+                              Service Price & Collect EMI
+                            </button>
+
+                            {/* 1. Manage Tasks (AddWorkEffort) */}
+                            {!isSalesEmployeeView && (
+                              <button
+                                onClick={() => {
+                                  openManageTasks(item);
+                                  setActiveMenuId(null);
+                                }}
+                                className="w-full px-3 py-2 hover:bg-slate-50 text-slate-700 font-medium flex items-center gap-2 cursor-pointer"
+                              >
+                                <ListTodo className="w-3.5 h-3.5 text-blue-600" />
+                                Manage Tasks
+                              </button>
+                            )}
+
+                            {/* 2. Edit Customer (EditCustomer) */}
+                            {!isSalesEmployeeView && (
+                              <button
+                                onClick={() => {
+                                  openEditCustomer(item);
+                                  setActiveMenuId(null);
+                                }}
+                                className="w-full px-3 py-2 hover:bg-slate-50 text-slate-700 font-medium flex items-center gap-2 cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5 text-amber-600" />
+                                Edit Customer
+                              </button>
+                            )}
+
+                            {/* 3. Add New Order (addNewOrder) */}
+                            <button
+                              onClick={() => {
+                                openAddOrder(item);
                                 setActiveMenuId(null);
                               }}
                               className="w-full px-3 py-2 hover:bg-slate-50 text-slate-700 font-medium flex items-center gap-2 cursor-pointer"
                             >
-                              <ListTodo className="w-3.5 h-3.5 text-blue-600" />
-                              Manage Tasks
+                              <PlusCircle className="w-3.5 h-3.5 text-emerald-600" />
+                              Add New Order
                             </button>
-                          )}
 
-                          {/* 2. Edit Customer (EditCustomer) */}
-                          {!isSalesEmployeeView && (
-                            <button
-                              onClick={() => {
-                                openEditCustomer(item);
-                                setActiveMenuId(null);
-                              }}
-                              className="w-full px-3 py-2 hover:bg-slate-50 text-slate-700 font-medium flex items-center gap-2 cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5 text-amber-600" />
-                              Edit Customer
-                            </button>
-                          )}
+                            {/* 4. Create Customer (createCustomer - Requested by User) */}
+                            {!isSalesEmployeeView && (
+                              <button
+                                onClick={() => {
+                                  openCreateCustomer(item);
+                                  setActiveMenuId(null);
+                                }}
+                                className="w-full px-3 py-2 hover:bg-purple-50 text-purple-700 font-semibold flex items-center gap-2 cursor-pointer"
+                              >
+                                <UserPlus className="w-3.5 h-3.5 text-purple-600" />
+                                Create Customer
+                              </button>
+                            )}
 
-                          {/* 3. Add New Order (addNewOrder) */}
-                          <button
-                            onClick={() => {
-                              openAddOrder(item);
-                              setActiveMenuId(null);
-                            }}
-                            className="w-full px-3 py-2 hover:bg-slate-50 text-slate-700 font-medium flex items-center gap-2 cursor-pointer"
-                          >
-                            <PlusCircle className="w-3.5 h-3.5 text-emerald-600" />
-                            Add New Order
-                          </button>
+                            {/* 5. Edit Sub Customer (EditSubCustomer) */}
+                            {!isSalesEmployeeView && (
+                              <button
+                                onClick={() => {
+                                  openEditSubCustomer(item);
+                                  setActiveMenuId(null);
+                                }}
+                                className="w-full px-3 py-2 hover:bg-slate-50 text-slate-700 font-medium flex items-center gap-2 cursor-pointer"
+                              >
+                                <Tag className="w-3.5 h-3.5 text-indigo-600" />
+                                Edit Sub Customer
+                              </button>
+                            )}
 
-                          {/* 4. Create Customer (createCustomer - Requested by User) */}
-                          {!isSalesEmployeeView && (
-                            <button
-                              onClick={() => {
-                                openCreateCustomer(item);
-                                setActiveMenuId(null);
-                              }}
-                              className="w-full px-3 py-2 hover:bg-purple-50 text-purple-700 font-semibold flex items-center gap-2 cursor-pointer"
-                            >
-                              <UserPlus className="w-3.5 h-3.5 text-purple-600" />
-                              Create Customer
-                            </button>
-                          )}
+                            {/* 6. Add Appointment (AddAppointment) */}
+                            {!isSalesEmployeeView && (
+                              <button
+                                onClick={() => {
+                                  openAddAppointment(item);
+                                  setActiveMenuId(null);
+                                }}
+                                className="w-full px-3 py-2 hover:bg-slate-50 text-slate-700 font-medium flex items-center gap-2 cursor-pointer"
+                              >
+                                <Calendar className="w-3.5 h-3.5 text-teal-600" />
+                                Add Appointment
+                              </button>
+                            )}
 
-                          {/* 5. Edit Sub Customer (EditSubCustomer) */}
-                          {!isSalesEmployeeView && (
-                            <button
-                              onClick={() => {
-                                openEditSubCustomer(item);
-                                setActiveMenuId(null);
-                              }}
-                              className="w-full px-3 py-2 hover:bg-slate-50 text-slate-700 font-medium flex items-center gap-2 cursor-pointer"
-                            >
-                              <Tag className="w-3.5 h-3.5 text-indigo-600" />
-                              Edit Sub Customer
-                            </button>
-                          )}
-
-                          {/* 6. Add Appointment (AddAppointment) */}
-                          {!isSalesEmployeeView && (
-                            <button
-                              onClick={() => {
-                                openAddAppointment(item);
-                                setActiveMenuId(null);
-                              }}
-                              className="w-full px-3 py-2 hover:bg-slate-50 text-slate-700 font-medium flex items-center gap-2 cursor-pointer"
-                            >
-                              <Calendar className="w-3.5 h-3.5 text-teal-600" />
-                              Add Appointment
-                            </button>
-                          )}
-
-                          {/* 7. Delete Order (DeleteCustomer) */}
-                          {!isSalesEmployeeView && (
-                            <button
-                              onClick={() => {
-                                openDeleteConfirm(item);
-                                setActiveMenuId(null);
-                              }}
-                              className="w-full px-3 py-2 hover:bg-red-50 text-red-600 font-medium flex items-center gap-2 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5 text-red-600" />
-                              Delete Order
-                            </button>
-                          )}
-                        </div>
-                      )}
+                            {/* 7. Delete Order (DeleteCustomer) */}
+                            {!isSalesEmployeeView && (
+                              <button
+                                onClick={() => {
+                                  openDeleteConfirm(item);
+                                  setActiveMenuId(null);
+                                }}
+                                className="w-full px-3 py-2 hover:bg-red-50 text-red-600 font-medium flex items-center gap-2 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5 text-red-600" />
+                                Delete Order
+                              </button>
+                            )}
+                          </div>,
+                          document.body
+                        )}
                     </td>
                   </tr>
                 ))
@@ -1802,57 +1976,44 @@ export default function CrmAccountsPage() {
         {/* Pagination Bar */}
         <div className="p-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
           <span>
-            Showing {(currentPage - 1) * pageSize + 1} to{' '}
-            {Math.min(currentPage * pageSize, totalCount || customers.length)} of{' '}
-            {totalCount || customers.length} entries
+            Showing {customerRangeStart} to {customerRangeEnd} of {listTotal} entries
           </span>
           <div className="flex items-center gap-1">
             <button
               onClick={() => setCurrentPage(Math.max(1, currentPage - 1))}
-              disabled={currentPage === 1}
+              disabled={currentPage === 1 || showingAllCustomers}
               className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Previous
             </button>
-            {Array.from(
-              { length: Math.min(5, Math.ceil((totalCount || customers.length) / pageSize)) },
-              (_, i) => {
-                const pageNum = i + 1;
-                return (
-                  <button
-                    key={pageNum}
-                    onClick={() => setCurrentPage(pageNum)}
-                    className={`px-2.5 py-1 rounded ${
-                      currentPage === pageNum
-                        ? 'bg-[#1E3A8A] text-white font-bold'
-                        : 'border border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    {pageNum}
-                  </button>
-                );
-              }
-            )}
-            {Math.ceil((totalCount || customers.length) / pageSize) > 5 && (
-              <span className="px-1 text-slate-400">...</span>
-            )}
-            {Math.ceil((totalCount || customers.length) / pageSize) > 5 && (
+            {Array.from({ length: Math.min(5, customerTotalPages) }, (_, i) => {
+              const pageNum = i + 1;
+              return (
+                <button
+                  key={pageNum}
+                  onClick={() => setCurrentPage(pageNum)}
+                  className={`px-2.5 py-1 rounded ${
+                    currentPage === pageNum
+                      ? 'bg-[#1E3A8A] text-white font-bold'
+                      : 'border border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                  }`}
+                >
+                  {pageNum}
+                </button>
+              );
+            })}
+            {customerTotalPages > 5 && <span className="px-1 text-slate-400">...</span>}
+            {customerTotalPages > 5 && (
               <button
-                onClick={() =>
-                  setCurrentPage(Math.ceil((totalCount || customers.length) / pageSize))
-                }
+                onClick={() => setCurrentPage(customerTotalPages)}
                 className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700"
               >
-                {Math.ceil((totalCount || customers.length) / pageSize)}
+                {customerTotalPages}
               </button>
             )}
             <button
-              onClick={() =>
-                setCurrentPage(
-                  Math.min(Math.ceil((totalCount || customers.length) / pageSize), currentPage + 1)
-                )
-              }
-              disabled={currentPage === Math.ceil((totalCount || customers.length) / pageSize)}
+              onClick={() => setCurrentPage(Math.min(customerTotalPages, currentPage + 1))}
+              disabled={currentPage === customerTotalPages || showingAllCustomers}
               className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Next
@@ -2247,8 +2408,8 @@ export default function CrmAccountsPage() {
               )}
 
               {/* Row 4: Apply Coupon, Discount Amount, Payment Mode */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="min-w-0">
                   <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                     Apply Coupon
                   </label>
@@ -2271,7 +2432,7 @@ export default function CrmAccountsPage() {
                           handleApplyCoupon();
                         }
                       }}
-                      className="w-full bg-white border border-[#CBD5E1] rounded-xl px-3 py-2 text-slate-800 uppercase focus:outline-none text-xs font-semibold"
+                      className="w-full min-w-0 bg-white border border-[#CBD5E1] rounded-xl px-3 py-2 text-slate-800 uppercase focus:outline-none text-xs font-semibold"
                     />
                     <button
                       type="button"
@@ -2835,8 +2996,8 @@ export default function CrmAccountsPage() {
               </div>
 
               {/* Row 4: Apply Coupon | Discount Amount | Payment Mode */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="min-w-0">
                   <label className="block text-[11px] font-bold text-slate-600 mb-1">
                     Apply Coupon
                   </label>
@@ -2846,7 +3007,7 @@ export default function CrmAccountsPage() {
                       placeholder="enter coupon code if any"
                       value={orderCoupon}
                       onChange={(e) => setOrderCoupon(e.target.value.toUpperCase())}
-                      className="flex-1 bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 uppercase focus:bg-white focus:ring-2 focus:ring-[#7C3AED]/20 focus:border-[#7C3AED]"
+                      className="flex-1 min-w-0 bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 uppercase focus:bg-white focus:ring-2 focus:ring-[#7C3AED]/20 focus:border-[#7C3AED]"
                     />
                     <button
                       type="button"
@@ -3110,11 +3271,11 @@ export default function CrmAccountsPage() {
                 </div>
                 <div>
                   <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                    Email Address *
+                    Email Address
                   </label>
+                  {/* Older customers often have "NA" as email; only check a newly typed one. */}
                   <input
-                    type="email"
-                    required
+                    type={editEmail === (activeCustomer.email || '') ? 'text' : 'email'}
                     value={editEmail}
                     onChange={(e) => setEditEmail(e.target.value)}
                     className="w-full bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 focus:bg-white focus:ring-2 focus:ring-[#7C3AED]/20 focus:border-[#7C3AED]"
@@ -3633,8 +3794,8 @@ export default function CrmAccountsPage() {
               </div>
 
               {/* Row 4: Apply Coupon | Discount Amount | Payment Mode */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="min-w-0">
                   <label className="block text-[11px] font-bold text-slate-600 mb-1">
                     Apply Coupon
                   </label>
@@ -3644,7 +3805,7 @@ export default function CrmAccountsPage() {
                       placeholder="enter coupon code if any"
                       value={createCustCoupon}
                       onChange={(e) => setCreateCustCoupon(e.target.value.toUpperCase())}
-                      className="flex-1 bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 uppercase focus:bg-white focus:ring-2 focus:ring-[#7C3AED]/20 focus:border-[#7C3AED]"
+                      className="flex-1 min-w-0 bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 uppercase focus:bg-white focus:ring-2 focus:ring-[#7C3AED]/20 focus:border-[#7C3AED]"
                     />
                     <button
                       type="button"
@@ -3804,8 +3965,14 @@ export default function CrmAccountsPage() {
                   <input
                     type="file"
                     accept="image/*"
+                    onChange={(e) => setCreateCustScreenshot(e.target.files?.[0] || null)}
                     className="w-full bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-700 text-[11px] file:mr-2 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-[#1B365D] file:text-white hover:file:bg-[#162d4e]"
                   />
+                  {createCustScreenshot && (
+                    <p className="text-[10px] mt-1 text-slate-500 truncate">
+                      {createCustScreenshot.name}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -3820,25 +3987,7 @@ export default function CrmAccountsPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setCreateCustName(activeCustomer.name);
-                    setCreateCustBusiness(
-                      activeCustomer.company === '—' ? '' : activeCustomer.company
-                    );
-                    setCreateCustSubCustomer(
-                      activeCustomer.subCustomer
-                        ? `${activeCustomer.subCustomer} (New Entity)`
-                        : 'OPC Branch'
-                    );
-                    setCreateCustEmail(activeCustomer.email);
-                    setCreateCustMobile(activeCustomer.mobile);
-                    setCreateCustState(activeCustomer.state);
-                    setCreateCustCity(activeCustomer.city === '—' ? '' : activeCustomer.city);
-                    setCreateCustPrice(0);
-                    setCreateCustDiscount(0);
-                    setCreateCustCoupon('');
-                    setCreateCustCouponMsg(null);
-                  }}
+                  onClick={() => openCreateCustomer(activeCustomer)}
                   className="px-8 py-2.5 rounded-full bg-gradient-to-r from-rose-500 to-red-600 hover:from-rose-600 hover:to-red-700 text-white font-bold text-xs shadow-sm transition-all cursor-pointer"
                 >
                   Reset

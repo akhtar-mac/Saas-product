@@ -2,9 +2,9 @@ name: CI Quality Gate & Type Check
 
 on:
   push:
-    branches: [main, staging, cursor/marketing-coach-postiz-3cbf]
+    branches: [main, staging]
   pull_request:
-    branches: [main, cursor/white-label-marketing-3cbf]
+    branches: [main]
 
 jobs:
   validate:
@@ -17,6 +17,8 @@ jobs:
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -27,5 +29,11 @@ jobs:
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Generate Prisma Client
+        run: pnpm --filter @etaxwala/api db:generate
+
       - name: Monorepo Build & Typecheck
         run: pnpm build
+
+      - name: Run Tests
+        run: pnpm test

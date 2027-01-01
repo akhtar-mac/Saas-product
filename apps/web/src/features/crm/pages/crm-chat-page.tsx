@@ -36,6 +36,7 @@ import { RequestMoneyModal } from '../components/request-money-modal';
 import { FulfillPaymentModal } from '../components/fulfill-payment-modal';
 import { AdminFloatDrawer } from '../components/admin-float-drawer';
 import { API_BASE_URL } from '@/lib/api-base';
+import { Link } from 'react-router-dom';
 import {
   playStaffChatChime,
   playStaffMessageSentChime,
@@ -337,6 +338,30 @@ export default function CrmChatPage() {
     }
   };
 
+  const handleAcceptRequest = async (requestId: number) => {
+    try {
+      const res = await fetch(`${API_BASE}/v1/disbursements/requests/${requestId}/accept`, {
+        method: 'POST',
+        headers: authHeaders,
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.paymentRequest && m.paymentRequest.id === requestId) {
+              return { ...m, paymentRequest: data.data };
+            }
+            return m;
+          })
+        );
+      } else {
+        alert(data.error || 'Failed to accept request.');
+      }
+    } catch (err: any) {
+      alert(err.message || 'Error accepting request.');
+    }
+  };
+
   const handleRejectRequest = async (requestId: number, reason: string) => {
     try {
       const res = await fetch(`${API_BASE}/v1/disbursements/requests/${requestId}/reject`, {
@@ -549,6 +574,16 @@ export default function CrmChatPage() {
             <CreditCard className="w-3.5 h-3.5" />
             <span>Request Money</span>
           </button>
+
+          {canViewFloat && (
+            <Link
+              to="/crm/disbursements"
+              className="px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 border bg-white text-[#1B365D] border-[#EAE6DD] hover:bg-slate-50"
+              title="Open Accounts Disbursement Tracker"
+            >
+              Tracker
+            </Link>
+          )}
 
           {/* Admin / Accounts Officer ONLY: Float Balance & Audit Tracker */}
           {canViewFloat && (
@@ -1015,13 +1050,16 @@ export default function CrmChatPage() {
                               request={parsedPaymentReq}
                               isSelf={isSelf}
                               canFulfill={canFulfill}
+                              onAcceptClick={(r) => handleAcceptRequest(r.id)}
                               onFulfillClick={(r) => {
                                 setSelectedFulfillRequest(r);
                                 setShowFulfillModal(true);
                               }}
                               onRejectClick={(r) => {
                                 const reason = window.prompt(
-                                  'Please enter the reason for declining this request:'
+                                  r.status === 'PAID'
+                                    ? 'This request is already paid. Enter a reason to reject it and refund the Accounts float:'
+                                    : 'Please enter the reason for declining this request:'
                                 );
                                 if (reason && reason.trim()) {
                                   handleRejectRequest(r.id, reason.trim());

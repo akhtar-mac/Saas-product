@@ -97,7 +97,7 @@ export const ROLES: RoleDef[] = [
     legacyUserType: null,
     category: 'Sales',
   },
-  { id: 14, key: 'hr', name: 'HR Manager', legacyUserType: null, category: 'Administration' },
+  { id: 14, key: 'hr', name: 'HR Manager', legacyUserType: 12, category: 'Administration' },
   {
     id: 15,
     key: 'website_manager',
@@ -380,13 +380,32 @@ export const ROLE_DEFAULTS: Record<number, string[]> = {
     'ads:manage',
     'blogs:manage',
   ],
+  // Operations Assistant — matches the old CRM "Assistant/Operation" sidebar:
+  // Dashboard, Manage Employee (ops staff), Manage Customer (+offline customer
+  // creation, tickets, timeline, EMI), Manage Tasks (view/assign/edit/delete),
+  // Customers Details, Appointments, Coupons.
   12: [
     'dashboard:view',
     ...CHAT,
     'operations:view',
+    'operations:employees',
+    'operations:customers_view',
+    'operations:customers_create',
+    'operations:customers_edit',
+    'operations:customer_details',
+    'operations:customer_timeline',
+    'operations:customer_dues',
     'operations:tasks_view',
+    'operations:tasks_view_all',
+    'operations:tasks_assign',
     'operations:tasks_edit',
+    'operations:tasks_delete',
     'operations:internal_tasks_view',
+    'operations:internal_tasks_manage',
+    'appointments:view',
+    'appointments:create',
+    'appointments:edit',
+    'coupons:manage',
   ],
   13: [
     'dashboard:view',

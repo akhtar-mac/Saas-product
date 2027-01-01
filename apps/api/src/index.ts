@@ -24,6 +24,7 @@ import itDeskRoutes from './routes/it-desk.routes.js';
 import infrastructureRoutes from './routes/infrastructure.routes.js';
 import aiAutomationRoutes from './routes/ai-automation.routes.js';
 import disbursementRoutes from './routes/disbursement.routes.js';
+import publicInquiryRoutes from './routes/public-inquiry.routes.js';
 import desktrackRoutes from './routes/desktrack.routes.js';
 import desktopClientRoutes from './routes/desktop-client.routes.js';
 import { rbacGuard } from './rbac/route-guard.js';
@@ -143,14 +144,15 @@ app.use('/v1/crm/profile', profileRoutes);
 app.use('/v1/staff/profile', profileRoutes);
 app.use('/v1/crm/hrms', hrmsRoutes);
 app.use('/v1/staff/hrms', hrmsRoutes);
+app.use('/v1/crm/marketing-automation', marketingAutomationRoutes);
+app.use('/v1/staff/marketing-automation', marketingAutomationRoutes);
 app.use('/v1/crm/desktrack', desktrackRoutes);
 app.use('/v1/staff/desktrack', desktrackRoutes);
 
 app.use('/v1/public', settingsRoutes.publicRouter);
 app.use('/v1/crm/settings', settingsRoutes.adminRouter);
 app.use('/v1/staff/settings', settingsRoutes.adminRouter);
-app.use('/v1/crm/marketing-automation', marketingAutomationRoutes);
-app.use('/v1/staff/marketing-automation', marketingAutomationRoutes);
+app.use('/v1/public', publicInquiryRoutes);
 
 app.use('/v1/crm', crmRoutes);
 
@@ -312,7 +314,7 @@ app.use(errorHandler);
 if (process.env.MARKETING_AUTOMATION_WORKER === 'on') startMarketingWorker();
 
 httpServer.listen(env.PORT, () => {
-  logger.info('✅ ETaxwala 2.0 API Server running with WebSockets', {
+  logger.info('CRM API server running with WebSockets', {
     port: env.PORT,
     env: env.NODE_ENV,
     endpoints: {

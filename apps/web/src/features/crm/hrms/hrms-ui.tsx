@@ -341,7 +341,6 @@ export function Legend() {
     'present',
     'late',
     'half_day',
-    'wfh',
     'leave',
     'absent',
     'holiday',

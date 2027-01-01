@@ -19,6 +19,7 @@ import {
   invalidateAccess,
 } from './rbac.service.js';
 import { attachRbac } from './route-guard.js';
+import { redactLastLogin } from './last-login-policy.js';
 import { hasTable, resetSchemaCache } from './schema-features.js';
 
 const router = Router();
@@ -199,6 +200,7 @@ router.get('/users', async (req, res) => {
     const ro = new Map(roleRows.map((o) => [`${o.user_source}:${n(o.user_id)}`, n(o.role_id)]));
     const { USER_TYPE_TO_ROLE } = await import('./catalog.js');
 
+    const actor = req.rbac?.profile || null;
     const list = [
       ...legacy.map((u) => {
         const key = `users:${n(u.id)}`;
@@ -214,7 +216,7 @@ router.get('/users', async (req, res) => {
           legacy_user_type: n(u.user_type),
           company_id: u.company_id,
           active: n(u.status) === 1,
-          last_login_at: u.last_login_at,
+          last_login_at: redactLastLogin(actor, roleId, u.last_login_at),
           created_at: u.created_at,
           grants: ov.get(key)?.g || 0,
           revokes: ov.get(key)?.r || 0,
@@ -234,7 +236,7 @@ router.get('/users', async (req, res) => {
           legacy_user_type: null,
           company_id: null,
           active: Boolean(n(s.is_active)),
-          last_login_at: s.last_login_at,
+          last_login_at: redactLastLogin(actor, roleId, s.last_login_at),
           created_at: s.created_at,
           grants: ov.get(key)?.g || 0,
           revokes: ov.get(key)?.r || 0,
@@ -274,9 +276,15 @@ router.get('/users/:source/:id', async (req, res) => {
             `SELECT phone, position, department, last_login_at FROM staff_users WHERE id = ?`,
             p.id
           );
+    const row = extra[0] || {};
     res.json({
       success: true,
-      data: { ...publicProfile(p), ...(extra[0] || {}), user_type: n(extra[0]?.user_type) },
+      data: {
+        ...publicProfile(p),
+        ...row,
+        last_login_at: redactLastLogin(actorOf(req), p.primaryRoleId, row.last_login_at),
+        user_type: n(row.user_type),
+      },
     });
   } catch (err) {
     send(res, err);

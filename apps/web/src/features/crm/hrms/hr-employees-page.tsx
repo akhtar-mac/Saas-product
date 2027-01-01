@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Contact, Lock, Save, Search, Unlock, Users } from 'lucide-react';
 import {
   api,
+  canSeeLastLoginColumn,
   ddmmyyyy,
   EMPLOYMENT_TYPES,
   fmtIST,
@@ -12,6 +13,7 @@ import {
   uploadPhoto,
   WEEKDAYS,
 } from './hrms-api';
+import { useAuthStore } from '@/store/auth-store';
 import {
   Avatar,
   Card,
@@ -60,6 +62,7 @@ function EditEmployee({
     work_location: row.work_location || '',
     employment_type: row.employment_type || '',
     joining_date: row.joining_date || '',
+    exit_date: row.exit_date || '',
     shift_start: row.shift_start || '',
     shift_locked: row.shift_locked,
     late_grace_minutes: row.late_grace_custom ? String(row.late_grace_minutes) : '',
@@ -76,11 +79,17 @@ function EditEmployee({
   const save = async () => {
     setBusy(true);
     setErr('');
+    if (f.joining_date && f.exit_date && f.exit_date < f.joining_date) {
+      setErr('Date of exit cannot be earlier than the joining date.');
+      setBusy(false);
+      return;
+    }
     try {
       const body = {
         ...f,
         employment_type: f.employment_type || null,
         joining_date: f.joining_date || null,
+        exit_date: f.exit_date || null,
         shift_start: f.shift_start || null,
         late_grace_minutes: f.late_grace_minutes === '' ? null : Number(f.late_grace_minutes),
       };
@@ -144,6 +153,7 @@ function EditEmployee({
           <p className="text-[10px] text-slate-400 text-center">JPG, PNG or WEBP · up to 2 MB</p>
           <div className="w-full mt-2 text-[10.5px] text-slate-500 space-y-0.5">
             <p>Joined: {ddmmyyyy(row.joining_date)}</p>
+            <p>Exit: {ddmmyyyy(row.exit_date)}</p>
             <p>Updated: {row.updated_at ? fmtIST(row.updated_at) : '—'}</p>
           </div>
         </div>
@@ -197,6 +207,29 @@ function EditEmployee({
                 value={f.joining_date}
                 onChange={(v) => setF({ ...f, joining_date: v })}
               />
+            </label>
+            <label>
+              <span className={labelCls}>Date of exit</span>
+              <DateInput
+                ariaLabel="Date of exit"
+                value={f.exit_date}
+                min={f.joining_date || undefined}
+                onChange={(v) => setF({ ...f, exit_date: v })}
+              />
+              {f.exit_date ? (
+                <button
+                  type="button"
+                  className="mt-1 text-[10.5px] font-semibold text-slate-500 hover:text-slate-700"
+                  onClick={() => setF({ ...f, exit_date: '' })}
+                >
+                  Clear exit date
+                </button>
+              ) : (
+                <span className="mt-1 block text-[10.5px] text-slate-400">
+                  Optional. Future dates are allowed for notice periods. Saving this does not
+                  deactivate the account.
+                </span>
+              )}
             </label>
           </div>
           <div className="rounded-xl border border-[#E6E3DC] bg-[#F7F6F2] p-3 space-y-3">
@@ -307,6 +340,8 @@ function EditEmployee({
 }
 
 export default function HrEmployeesPage() {
+  const { activeRole } = useAuthStore();
+  const showLastLogin = canSeeLastLoginColumn(activeRole);
   const [rows, setRows] = useState<StaffProfile[] | null>(null);
   const [ready, setReady] = useState(true);
   const [search, setSearch] = useState('');
@@ -393,6 +428,8 @@ export default function HrEmployeesPage() {
                   <th className="px-2 py-2">Role</th>
                   <th className="px-2 py-2">Shift</th>
                   <th className="px-2 py-2">Joined</th>
+                  <th className="px-2 py-2">Exit</th>
+                  {showLastLogin && <th className="px-2 py-2">Last login</th>}
                   <th className="px-4 py-2" />
                 </tr>
               </thead>
@@ -442,6 +479,14 @@ export default function HrEmployeesPage() {
                     <td className="px-2 py-2 text-slate-600 whitespace-nowrap">
                       {ddmmyyyy(r.joining_date)}
                     </td>
+                    <td className="px-2 py-2 text-slate-600 whitespace-nowrap">
+                      {ddmmyyyy(r.exit_date)}
+                    </td>
+                    {showLastLogin && (
+                      <td className="px-2 py-2 text-[11px] text-slate-500 whitespace-nowrap">
+                        {fmtIST(r.last_login_at)}
+                      </td>
+                    )}
                     <td className="px-4 py-2 text-right">
                       <button
                         className="btn-outline btn-sm"

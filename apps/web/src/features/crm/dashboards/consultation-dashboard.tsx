@@ -1,40 +1,93 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Calendar, Clock, PhoneCall, UserCheck, CheckCircle2, FileSpreadsheet } from 'lucide-react';
+import { useAuthStore } from '@/store/auth-store';
+import { API_BASE_URL } from '@/lib/api-base';
+
+interface Appointment {
+  id: number;
+  name: string;
+  email: string | null;
+  mobile: string | null;
+  city: string | null;
+  message: string | null;
+  ap_date: string | null;
+  ap_time: string | null;
+  ap_mode: string | null;
+  is_complete: number;
+  payment_status: number;
+  amount: number | null;
+  conduct_by: string | null;
+  date: string;
+}
+
+const inr = (n?: number | null) =>
+  '₹' + (Number(n) || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 });
+
+const todayStr = () => new Date().toISOString().slice(0, 10);
 
 export default function ConsultationDashboard() {
-  const appointments = [
+  const staffToken = useAuthStore((s) => s.staffToken);
+  const [appointments, setAppointments] = useState<Appointment[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    const headers: Record<string, string> = staffToken
+      ? { Authorization: `Bearer ${staffToken}` }
+      : {};
+    fetch(`${API_BASE_URL}/v1/crm/consultations?limit=100`, { headers })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.success && Array.isArray(d.data)) setAppointments(d.data);
+        else setError(true);
+      })
+      .catch(() => setError(true))
+      .finally(() => setLoading(false));
+  }, [staffToken]);
+
+  const today = todayStr();
+  const upcoming = appointments.filter(
+    (a) => !a.is_complete && (!a.ap_date || String(a.ap_date).slice(0, 10) >= today)
+  );
+  const todayCount = upcoming.filter((a) => String(a.ap_date || '').slice(0, 10) === today).length;
+  const completed = appointments.filter((a) => Number(a.is_complete) === 1);
+  const pipelineValue = appointments
+    .filter((a) => Number(a.payment_status) !== 1)
+    .reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
+
+  const kpis = [
     {
-      client: 'Vikram Joshi',
-      phone: '+91 98234 11223',
-      topic: 'Startup Tax Exemption (Section 80-IAC) Consultation',
-      time: 'Today, 2:30 PM',
-      mode: 'Google Meet Video',
-      status: 'Confirmed',
+      title: 'Appointments Today',
+      value: `${todayCount}`,
+      sub: `${upcoming.length} upcoming total`,
+      icon: Calendar,
+      color: '#003A66',
+      bg: 'rgba(0,58,102,0.08)',
     },
     {
-      client: 'Anand Kulkarni',
-      phone: '+91 97654 44332',
-      topic: 'Pvt Ltd vs LLP Structure Advisory',
-      time: 'Today, 4:00 PM',
-      mode: 'Telephonic',
-      status: 'Confirmed',
+      title: 'Upcoming Sessions',
+      value: `${upcoming.length}`,
+      sub: 'Scheduled advisory calls',
+      icon: Clock,
+      color: '#059669',
+      bg: 'rgba(5,150,105,0.08)',
     },
     {
-      client: 'Manisha Reddy',
-      phone: '+91 99887 66554',
-      topic: 'Export-Import Tax Incentive Planning',
-      time: 'Tomorrow, 11:00 AM',
-      mode: 'Telephonic',
-      status: 'Scheduled',
+      title: 'Completed',
+      value: `${completed.length}`,
+      sub: 'Sessions marked done',
+      icon: UserCheck,
+      color: '#7C3AED',
+      bg: 'rgba(124,58,237,0.08)',
     },
     {
-      client: 'Rajendra Deshmukh',
-      phone: '+91 98900 12345',
-      topic: 'FPC NABARD Subsidy Scheme Guidance',
-      time: '26 Aug, 10:30 AM',
-      mode: 'Google Meet Video',
-      status: 'Confirmed',
+      title: 'Pipeline Value',
+      value: inr(pipelineValue),
+      sub: 'Unpaid consultation amounts',
+      icon: CheckCircle2,
+      color: '#D97706',
+      bg: 'rgba(217,119,6,0.08)',
     },
   ];
 
@@ -56,51 +109,21 @@ export default function ConsultationDashboard() {
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="badge badge-green text-xs py-1.5 px-3">
-            Google Meet & Telephony Synced
-          </span>
           <Link to="/crm/quotations" className="btn btn-gold btn-sm">
             <FileSpreadsheet className="w-3.5 h-3.5" /> Quotations
           </Link>
         </div>
       </div>
 
+      {error && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold px-4 py-3 rounded-xl">
+          Could not load appointments. Please retry after some time.
+        </div>
+      )}
+
       {/* KPI Stats */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {[
-          {
-            title: 'Appointments Today',
-            value: '4 Calls',
-            sub: '2 2 Phone',
-            icon: Calendar,
-            color: '#003A66',
-            bg: 'rgba(0,58,102,0.08)',
-          },
-          {
-            title: 'Consultation Conversion',
-            value: '45.8%',
-            sub: 'Converted to paid service',
-            icon: CheckCircle2,
-            color: '#059669',
-            bg: 'rgba(5,150,105,0.08)',
-          },
-          {
-            title: 'Completed This Week',
-            value: '18 Sessions',
-            sub: 'Rated 4.9 / 5.0 CSAT',
-            icon: UserCheck,
-            color: '#7C3AED',
-            bg: 'rgba(124,58,237,0.08)',
-          },
-          {
-            title: 'Pipeline Value Created',
-            value: '₹3,40,000',
-            sub: 'From advisory calls',
-            icon: Clock,
-            color: '#D97706',
-            bg: 'rgba(217,119,6,0.08)',
-          },
-        ].map((kpi) => {
+        {kpis.map((kpi) => {
           const Icon = kpi.icon;
           return (
             <div
@@ -117,7 +140,9 @@ export default function ConsultationDashboard() {
                 </div>
               </div>
               <div className="mt-3">
-                <p className="font-display font-bold text-2xl text-slate-800">{kpi.value}</p>
+                <p className="font-display font-bold text-2xl text-slate-800">
+                  {loading ? '…' : kpi.value}
+                </p>
                 <p className="text-xs text-slate-400 mt-1">{kpi.sub}</p>
               </div>
             </div>
@@ -133,7 +158,7 @@ export default function ConsultationDashboard() {
               Upcoming Advisory Appointments
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              Direct link to join Google Meet or call the client
+              Booked consultations from the appointments module
             </p>
           </div>
           <span className="badge badge-navy">Appointments</span>
@@ -144,32 +169,68 @@ export default function ConsultationDashboard() {
             <thead>
               <tr>
                 <th>Client Name / Phone</th>
-                <th>Advisory Topic</th>
-                <th>Schedule Time</th>
+                <th>Topic / Message</th>
+                <th>Schedule</th>
                 <th>Mode</th>
                 <th>Status</th>
-                <th className="text-right">Action</th>
+                <th className="text-right">Contact</th>
               </tr>
             </thead>
             <tbody>
-              {appointments.map((a, idx) => (
-                <tr key={idx}>
-                  <td>
-                    <p className="font-bold text-slate-800 text-xs">{a.client}</p>
-                    <p className="text-[10px] font-mono text-brand-navy font-bold">{a.phone}</p>
+              {loading && (
+                <tr>
+                  <td colSpan={6} className="text-center text-xs text-slate-400 py-8">
+                    Loading…
                   </td>
-                  <td className="text-xs text-slate-700 font-medium">{a.topic}</td>
-                  <td className="text-xs text-slate-600 font-semibold">{a.time}</td>
+                </tr>
+              )}
+              {!loading && upcoming.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="text-center text-xs text-slate-400 py-8">
+                    No upcoming appointments.
+                  </td>
+                </tr>
+              )}
+              {upcoming.map((a) => (
+                <tr key={a.id}>
                   <td>
-                    <span className="badge badge-navy text-[10px]">{a.mode}</span>
+                    <p className="font-bold text-slate-800 text-xs">{a.name}</p>
+                    <p className="text-[10px] font-mono text-brand-navy font-bold">
+                      {a.mobile || '—'}
+                    </p>
+                  </td>
+                  <td className="text-xs text-slate-700 font-medium max-w-[220px] truncate">
+                    {a.message || a.city || '—'}
+                  </td>
+                  <td className="text-xs text-slate-600 font-semibold">
+                    {a.ap_date ? String(a.ap_date).slice(0, 10) : '—'}
+                    {a.ap_time ? ` · ${a.ap_time}` : ''}
                   </td>
                   <td>
-                    <span className="badge badge-green text-[10px]">{a.status}</span>
+                    <span className="badge badge-navy text-[10px]">{a.ap_mode || '—'}</span>
+                  </td>
+                  <td>
+                    <span
+                      className={`badge text-[10px] ${
+                        Number(a.payment_status) === 1 ? 'badge-green' : 'badge-gold'
+                      }`}
+                    >
+                      {Number(a.is_complete) === 1
+                        ? 'Completed'
+                        : Number(a.payment_status) === 1
+                          ? 'Paid'
+                          : 'Scheduled'}
+                    </span>
                   </td>
                   <td className="text-right">
-                    <button className="btn btn-primary btn-sm">
-                      <PhoneCall className="w-3.5 h-3.5" /> Join Session
-                    </button>
+                    {a.mobile && (
+                      <a
+                        href={`tel:${a.mobile}`}
+                        className="btn btn-primary btn-sm inline-flex items-center gap-1"
+                      >
+                        <PhoneCall className="w-3.5 h-3.5" /> Call
+                      </a>
+                    )}
                   </td>
                 </tr>
               ))}

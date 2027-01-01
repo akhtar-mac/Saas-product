@@ -66,6 +66,7 @@ const HrHolidaysPage = lazy(() => import('@/features/crm/hrms/hr-holidays-page')
 const HrEmployeesPage = lazy(() => import('@/features/crm/hrms/hr-employees-page'));
 const HrShiftsPage = lazy(() => import('@/features/crm/hrms/hr-shifts-page'));
 const HrDocumentsPage = lazy(() => import('@/features/crm/hrms/hr-documents-page'));
+const HrLiveBoard = lazy(() => import('@/features/crm/hrms/hr-live-board'));
 const CrmRecycleBinPage = lazy(() => import('@/features/crm/access/recycle-bin-page'));
 const CrmWonFormPage = lazy(() => import('@/features/crm/crm-won-form-page'));
 const CrmCallAnalyticsPage = lazy(() => import('@/features/crm/crm-call-analytics-page'));
@@ -80,6 +81,7 @@ const CrmInternalTasksPage = lazy(() => import('@/features/crm/crm-internal-task
 const CrmServiceQuestionsPage = lazy(() => import('@/features/crm/crm-service-questions-page'));
 const CrmCustomerDetailsPage = lazy(() => import('@/features/crm/crm-customer-details-page'));
 const CrmChatPage = lazy(() => import('@/features/crm/pages/crm-chat-page'));
+const CrmDisbursementsPage = lazy(() => import('@/features/crm/crm-disbursements-page'));
 const HrDashboard = lazy(() => import('@/features/crm/dashboards/hr-dashboard'));
 const MarketingDashboard = lazy(() => import('@/features/crm/dashboards/marketing-dashboard'));
 const MarketingAutomationPage = lazy(
@@ -97,6 +99,36 @@ const FranchiseEmployeeDashboard = lazy(
 );
 const CrmFranchiseManagePartnersOrders = lazy(
   () => import('@/features/crm/crm-franchise-manage-partners-orders')
+);
+const CrmFranchiseManageInquiries = lazy(
+  () => import('@/features/crm/crm-franchise-manage-inquiries')
+);
+const CrmFranchisePartnersLeads = lazy(() => import('@/features/crm/crm-franchise-partners-leads'));
+const CrmFranchiseTrainingVideos = lazy(
+  () => import('@/features/crm/crm-franchise-training-videos')
+);
+const CrmFranchiseServiceDocuments = lazy(
+  () => import('@/features/crm/crm-franchise-service-documents')
+);
+const CrmFranchiseAllServices = lazy(() => import('@/features/crm/crm-franchise-all-services'));
+const CrmFranchiseManageEmployee = lazy(
+  () => import('@/features/crm/crm-franchise-manage-employee')
+);
+const CrmFranchiseSingleService = lazy(() => import('@/features/crm/crm-franchise-single-service'));
+const CrmFranchiseInquiryFormLink = lazy(
+  () => import('@/features/crm/crm-franchise-inquiry-form-link')
+);
+const FranchiseInquiryFormPage = lazy(
+  () => import('@/features/marketing/inquiry-form/franchise-inquiry-form-page')
+);
+const CrmFranchisePartnerManageLeads = lazy(
+  () => import('@/features/crm/crm-franchise-partner-manage-leads')
+);
+const CrmFranchisePartnerManageInquiries = lazy(
+  () => import('@/features/crm/crm-franchise-partner-manage-inquiries')
+);
+const CrmFranchisePartnerCustomerOrders = lazy(
+  () => import('@/features/crm/crm-franchise-partner-customer-orders')
 );
 
 export default function App() {
@@ -140,6 +172,9 @@ export default function App() {
         <Route path="/portal/login" element={<ClientLoginPage />} />
         <Route path="/portal/signup" element={<ClientSignupPage />} />
         <Route path="/portal/forgot-password" element={<ClientForgotPasswordPage />} />
+
+        {/* ── Public franchise partner inquiry form (?ref=CODE) ─────── */}
+        <Route path="/inquiry-form" element={<FranchiseInquiryFormPage />} />
         <Route
           path="/portal"
           element={
@@ -250,6 +285,17 @@ export default function App() {
                 requiredPermission="hr:employees_manage"
               >
                 <HrShiftsPage />
+              </CrmProtectedRoute>
+            }
+          />
+          <Route
+            path="hr/live"
+            element={
+              <CrmProtectedRoute
+                allowedRoleIds={[1, 2, 14]}
+                requiredPermission={['hr:attendance_view', 'hr:attendance_manage']}
+              >
+                <HrLiveBoard />
               </CrmProtectedRoute>
             }
           />
@@ -370,6 +416,7 @@ export default function App() {
 
           {/* Staff Chat — Enterprise Socket.IO messaging */}
           <Route path="chat" element={<CrmChatPage />} />
+          <Route path="disbursements" element={<CrmDisbursementsPage />} />
 
           {/* Department Hubs: HR Desk, Marketing Suite & IT Command Center */}
           <Route path="hr" element={<HrDashboard />} />
@@ -407,6 +454,28 @@ export default function App() {
             path="franchise-manage-partners-orders"
             element={<CrmFranchiseManagePartnersOrders />}
           />
+          <Route path="franchise-manage-inquiries" element={<CrmFranchiseManageInquiries />} />
+          <Route path="franchise-partners-leads" element={<CrmFranchisePartnersLeads />} />
+          <Route path="franchise-training-videos" element={<CrmFranchiseTrainingVideos />} />
+          <Route path="franchise-service-documents" element={<CrmFranchiseServiceDocuments />} />
+          <Route path="franchise-all-services" element={<CrmFranchiseAllServices />} />
+          <Route path="franchise-manage-employee" element={<CrmFranchiseManageEmployee />} />
+          <Route path="franchise-single-service-fm" element={<CrmFranchiseSingleService />} />
+
+          {/* Franchise Partner (FE) pages — old FED module */}
+          <Route
+            path="franchise-employee-manage-leads"
+            element={<CrmFranchisePartnerManageLeads />}
+          />
+          <Route
+            path="franchise-employee-manage-inquiries"
+            element={<CrmFranchisePartnerManageInquiries />}
+          />
+          <Route
+            path="franchise-employee-customer-orders"
+            element={<CrmFranchisePartnerCustomerOrders />}
+          />
+          <Route path="franchise-inquiry-form-link" element={<CrmFranchiseInquiryFormLink />} />
         </Route>
 
         {/* ── 4. 404 ──────────────────────────────────────────────── */}

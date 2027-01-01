@@ -18,6 +18,7 @@ interface PaymentRequestCardProps {
   isSelf: boolean;
   _isSelf?: boolean;
   canFulfill: boolean;
+  onAcceptClick?: (req: DisbursementRequest) => void;
   onFulfillClick: (req: DisbursementRequest) => void;
   onRejectClick: (req: DisbursementRequest) => void;
 }
@@ -79,10 +80,12 @@ export const PaymentRequestCard: React.FC<PaymentRequestCardProps> = ({
   request,
   _isSelf,
   canFulfill,
+  onAcceptClick,
   onFulfillClick,
   onRejectClick,
 }) => {
   const [copiedUpi, setCopiedUpi] = useState(false);
+  const [copiedPhone, setCopiedPhone] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
   const [showProofModal, setShowProofModal] = useState(false);
 
@@ -91,13 +94,19 @@ export const PaymentRequestCard: React.FC<PaymentRequestCardProps> = ({
     color: 'bg-slate-50 text-slate-700 border-slate-200',
   };
 
-  const copyToClipboard = (text: string) => {
+  const copyToClipboard = (text: string, kind: 'upi' | 'phone' = 'upi') => {
     navigator.clipboard.writeText(text);
+    if (kind === 'phone') {
+      setCopiedPhone(true);
+      setTimeout(() => setCopiedPhone(false), 2000);
+      return;
+    }
     setCopiedUpi(true);
     setTimeout(() => setCopiedUpi(false), 2000);
   };
 
   const isPending = request.status === 'PENDING';
+  const isAccepted = request.status === 'ACCEPTED';
   const isPaid = request.status === 'PAID';
   const isRejected = request.status === 'REJECTED';
 
@@ -121,7 +130,9 @@ export const PaymentRequestCard: React.FC<PaymentRequestCardProps> = ({
             ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-800'
             : isRejected
               ? 'bg-rose-50 border-rose-200 text-rose-800'
-              : 'bg-amber-500/10 border-amber-500/20 text-amber-900'
+              : isAccepted
+                ? 'bg-sky-50 border-sky-200 text-sky-900'
+                : 'bg-amber-500/10 border-amber-500/20 text-amber-900'
         }`}
       >
         <div className="flex items-center gap-2">
@@ -131,7 +142,9 @@ export const PaymentRequestCard: React.FC<PaymentRequestCardProps> = ({
                 ? 'bg-emerald-600 text-white'
                 : isRejected
                   ? 'bg-rose-600 text-white'
-                  : 'bg-amber-600 text-white'
+                  : isAccepted
+                    ? 'bg-sky-600 text-white'
+                    : 'bg-amber-600 text-white'
             }`}
           >
             <CreditCard className="w-4 h-4" />
@@ -154,11 +167,14 @@ export const PaymentRequestCard: React.FC<PaymentRequestCardProps> = ({
               ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
               : isRejected
                 ? 'bg-rose-100 text-rose-800 border-rose-300'
-                : 'bg-amber-100 text-amber-800 border-amber-300 animate-pulse'
+                : isAccepted
+                  ? 'bg-sky-100 text-sky-800 border-sky-300'
+                  : 'bg-amber-100 text-amber-800 border-amber-300 animate-pulse'
           }`}
         >
           {isPaid && <CheckCircle2 className="w-3 h-3 text-emerald-600" />}
           {isRejected && <XCircle className="w-3 h-3 text-rose-600" />}
+          {isAccepted && <CheckCircle2 className="w-3 h-3 text-sky-600" />}
           {isPending && <Clock className="w-3 h-3 text-amber-600" />}
           {request.status}
         </span>
@@ -200,21 +216,21 @@ export const PaymentRequestCard: React.FC<PaymentRequestCardProps> = ({
           <p className="leading-relaxed">{request.purposeDescription}</p>
         </div>
 
-        {/* Payment Destination (UPI ID or QR Code) */}
+        {/* Payment Destination (UPI ID, phone, and/or QR Code) */}
         <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
           <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
             Payment Destination
           </span>
 
-          <div className="flex items-center justify-between gap-2">
-            {request.upiId ? (
-              <div className="flex-1 flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200">
+          <div className="space-y-2">
+            {request.upiId && (
+              <div className="flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200">
                 <span className="font-mono font-bold text-xs text-[#1B365D] select-all">
-                  {request.upiId}
+                  UPI: {request.upiId}
                 </span>
                 <button
                   type="button"
-                  onClick={() => copyToClipboard(request.upiId!)}
+                  onClick={() => copyToClipboard(request.upiId!, 'upi')}
                   className="p-1 rounded hover:bg-slate-200 text-slate-600 transition-colors flex items-center gap-1 text-[11px] font-medium"
                   title="Copy UPI ID"
                 >
@@ -231,8 +247,34 @@ export const PaymentRequestCard: React.FC<PaymentRequestCardProps> = ({
                   )}
                 </button>
               </div>
-            ) : request.qrCodeUrl ? (
-              <div className="flex-1 flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200">
+            )}
+            {request.payeePhone && (
+              <div className="flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200">
+                <span className="font-mono font-bold text-xs text-[#1B365D] select-all">
+                  Phone: {request.payeePhone}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => copyToClipboard(request.payeePhone!, 'phone')}
+                  className="p-1 rounded hover:bg-slate-200 text-slate-600 transition-colors flex items-center gap-1 text-[11px] font-medium"
+                  title="Copy phone number"
+                >
+                  {copiedPhone ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      <span className="text-emerald-600 text-[10px]">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span className="text-[10px]">Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+            {request.qrCodeUrl && (
+              <div className="flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200">
                 <div className="flex items-center gap-2">
                   <QrCode className="w-4 h-4 text-[#7C3AED]" />
                   <span className="text-xs font-bold text-slate-700">Attached QR Code</span>
@@ -245,8 +287,9 @@ export const PaymentRequestCard: React.FC<PaymentRequestCardProps> = ({
                   <Eye className="w-3 h-3" /> View / Scan QR
                 </button>
               </div>
-            ) : (
-              <span className="text-xs text-slate-400 italic">No direct UPI/QR specified</span>
+            )}
+            {!request.upiId && !request.payeePhone && !request.qrCodeUrl && (
+              <span className="text-xs text-slate-400 italic">No UPI, phone, or QR specified</span>
             )}
           </div>
         </div>
@@ -306,16 +349,21 @@ export const PaymentRequestCard: React.FC<PaymentRequestCardProps> = ({
           </div>
         )}
 
-        {/* Action Controls for Accounts Officer / Admin when Pending */}
+        {isAccepted && (
+          <div className="p-3 bg-sky-50 border border-sky-200 rounded-xl text-xs text-sky-900">
+            Accepted by Accounts. Record the payment with a UTR to mark it paid.
+          </div>
+        )}
+
         {isPending && canFulfill && (
           <div className="pt-2 flex items-center gap-2">
             <button
               type="button"
-              onClick={() => onFulfillClick(request)}
-              className="flex-1 py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-bold text-xs shadow-xs transition-all flex items-center justify-center gap-1.5"
+              onClick={() => onAcceptClick?.(request)}
+              className="flex-1 py-2 px-3 rounded-xl bg-gradient-to-r from-[#1B365D] to-[#0084D1] hover:from-[#142845] hover:to-[#0074b8] text-white font-bold text-xs shadow-xs transition-all flex items-center justify-center gap-1.5"
             >
-              <CreditCard className="w-3.5 h-3.5" />
-              Pay & Attach Proof
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              Accept Request
             </button>
             <button
               type="button"
@@ -323,6 +371,38 @@ export const PaymentRequestCard: React.FC<PaymentRequestCardProps> = ({
               className="py-2 px-3 rounded-xl bg-slate-100 hover:bg-rose-50 hover:text-rose-700 text-slate-600 font-bold text-xs transition-all border border-slate-200"
             >
               Reject
+            </button>
+          </div>
+        )}
+
+        {isAccepted && canFulfill && (
+          <div className="pt-2 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onFulfillClick(request)}
+              className="flex-1 py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-bold text-xs shadow-xs transition-all flex items-center justify-center gap-1.5"
+            >
+              <CreditCard className="w-3.5 h-3.5" />
+              Pay & Record UTR
+            </button>
+            <button
+              type="button"
+              onClick={() => onRejectClick(request)}
+              className="py-2 px-3 rounded-xl bg-slate-100 hover:bg-rose-50 hover:text-rose-700 text-slate-600 font-bold text-xs transition-all border border-slate-200"
+            >
+              Reject
+            </button>
+          </div>
+        )}
+
+        {isPaid && canFulfill && (
+          <div className="pt-2 flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => onRejectClick(request)}
+              className="py-2 px-3 rounded-xl bg-slate-100 hover:bg-rose-50 hover:text-rose-700 text-slate-600 font-bold text-xs transition-all border border-slate-200"
+            >
+              Reject & Refund Float
             </button>
           </div>
         )}

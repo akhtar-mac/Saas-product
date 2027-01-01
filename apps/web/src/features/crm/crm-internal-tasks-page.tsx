@@ -182,11 +182,22 @@ export default function CrmInternalTasksPage() {
     setTimelineModalOpen(true);
   };
 
-  const filteredTasks = tasks.filter(
-    (t) =>
-      t.taskName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      t.assignedTo.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  const q = searchTerm.trim().toLowerCase();
+  const filteredTasks = tasks.filter((t) => {
+    if (!q) return true;
+    return (
+      (t.taskName || '').toLowerCase().includes(q) ||
+      (t.assignedTo || '').toLowerCase().includes(q) ||
+      (t.addedBy || '').toLowerCase().includes(q) ||
+      (t.createdAt || '').toLowerCase().includes(q) ||
+      (STATUS_LABELS[t.status] || '').toLowerCase().includes(q) ||
+      (t.comments || []).some(
+        (c) =>
+          (c.comment || '').toLowerCase().includes(q) ||
+          (c.username || '').toLowerCase().includes(q)
+      )
+    );
+  });
 
   return (
     <div className="p-6 bg-[#FAF9F5] min-h-screen">

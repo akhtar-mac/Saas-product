@@ -123,6 +123,20 @@ export const RULES: Rule[] = [
   C('POST', '/recycle-bin/:id/restore', ['recycle_bin:restore']),
   C('DELETE', '/recycle-bin/:id', ['recycle_bin:purge']),
 
+  // ── Marketing automation (dry-run). The router re-checks paid and webinars.
+  C('GET|POST|PUT|PATCH|DELETE', '/marketing-automation', [
+    'marketing:view',
+    'blogs:manage',
+    'ads:manage',
+    'webinars:manage',
+  ]),
+  C('GET|POST|PUT|PATCH|DELETE', '/marketing-automation/**', [
+    'marketing:view',
+    'blogs:manage',
+    'ads:manage',
+    'webinars:manage',
+  ]),
+
   // ── My Profile (every signed-in staff member, own data only) ─────────────
   C('*', '/profile/**', ['__any']),
 
@@ -156,6 +170,17 @@ export const RULES: Rule[] = [
     'hr:leaves_approve',
     'hr:employees_manage',
   ]),
+  C('GET', '/hrms/offices', ['hr:attendance_view', 'hr:attendance_manage', 'hr:employees_manage']),
+  C('POST|PATCH', '/hrms/offices/**', ['hr:attendance_manage', 'hr:employees_manage']),
+  C('POST', '/hrms/offices', ['hr:attendance_manage', 'hr:employees_manage']),
+  C('PUT', '/hrms/staff-branch', ['hr:attendance_manage', 'hr:employees_manage']),
+  C('GET', '/hrms/leave-quotas', ['hr:leaves_approve', 'hr:employees_manage']),
+  C('GET|PUT', '/hrms/leave-quotas/**', ['hr:leaves_approve', 'hr:employees_manage']),
+  C('PUT', '/hrms/leave-quotas', ['hr:leaves_approve']),
+  C('GET', '/hrms/documents', ['hr:employees_manage']),
+  C('GET', '/hrms/documents/**', ['hr:employees_manage']),
+  C('POST', '/hrms/documents/**', ['hr:employees_manage']),
+  C('POST', '/hrms/documents', ['hr:employees_manage']),
   R('GET', '/v1/hr/workforce-summary', ['hr:view', 'hr:attendance_view']),
 
   // ── Dashboard & shared pickers ───────────────────────────────────────────
@@ -182,6 +207,7 @@ export const RULES: Rule[] = [
   C('GET', '/leads', ['leads:view_own', 'leads:view_all'], ownLeads),
   C('GET', '/leads/counts', ['leads:view_own', 'leads:view_all'], ownLeads),
   C('POST', '/leads', ['leads:create']),
+  C('POST', '/leads/import', ['leads:create']),
   C('POST', '/leads/assign', ['leads:assign']),
   C('POST', '/leads/followup', ['leads:edit']),
   C('DELETE', '/leads/:id', ['leads:delete']),
