@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../config/db.js';
+import { isHiddenStaff } from '../config/hidden-staff.js';
 import { reqHas } from '../rbac/route-guard.js';
 import {
   getCallStats,
@@ -16,6 +17,15 @@ import {
 } from '../middleware/auth.middleware.js';
 
 const router = Router();
+
+function missingTable(err: unknown): boolean {
+  const msg = String((err as { message?: string })?.message || '');
+  const code = String((err as { code?: string })?.code || '');
+  return (
+    code === 'P2021' ||
+    /doesn't exist|does not exist|ER_NO_SUCH_TABLE|Unknown table|\b1146\b/i.test(msg)
+  );
+}
 
 // Roles allowed to view call reports across all staff & filter by ?user_id=
 // 1: super_admin, 2: admin, 3: operations_manager, 4: sales_manager
@@ -215,6 +225,10 @@ router.get(
       res.json({ success: true, data: results });
     } catch (err) {
       console.error('team analytics failed:', (err as Error).message);
+      if (missingTable(err)) {
+        res.json({ success: true, data: [], warning: 'Call history is not available yet.' });
+        return;
+      }
       res.status(500).json({ success: false, error: 'Failed to fetch team analytics.' });
     }
   }
@@ -247,6 +261,10 @@ router.get(
       res.json({ success: true, data: results });
     } catch (err) {
       console.error('all analytics failed:', (err as Error).message);
+      if (missingTable(err)) {
+        res.json({ success: true, data: [], warning: 'Call history is not available yet.' });
+        return;
+      }
       res.status(500).json({ success: false, error: 'Failed to fetch analytics.' });
     }
   }
@@ -257,20 +275,26 @@ router.get(
 router.get('/staff', verifyJWT, requireRole(CALL_MANAGERS), async (req: Request, res: Response) => {
   try {
     const rows: any[] = await prisma.$queryRaw`
-        SELECT u.id, u.username AS name, u.user_type AS role_id
+        SELECT u.id, u.username AS name, u.user_type AS role_id, u.email
         FROM users u
-        WHERE (u.user_type = 6 AND u.status = 1)
-           OR EXISTS (SELECT 1 FROM call_history ch WHERE ch.user_id = u.id)
+        WHERE u.status = 1
+          AND ((u.user_type = 6) OR EXISTS (SELECT 1 FROM call_history ch WHERE ch.user_id = u.id))
         ORDER BY u.username ASC
       `;
-    const staff = rows.map((r) => ({
-      id: Number(r.id),
-      name: r.name || `User #${Number(r.id)}`,
-      role_id: Number(r.role_id ?? 6),
-    }));
+    const staff = rows
+      .filter((r) => !isHiddenStaff(r.email))
+      .map((r) => ({
+        id: Number(r.id),
+        name: r.name || `User #${Number(r.id)}`,
+        role_id: Number(r.role_id ?? 6),
+      }));
     res.json({ success: true, data: staff });
   } catch (err) {
     console.error('staff list failed:', (err as Error).message);
+    if (missingTable(err)) {
+      res.json({ success: true, data: [], warning: 'Staff call list is not available yet.' });
+      return;
+    }
     res.status(500).json({ success: false, error: 'Failed to fetch staff list.' });
   }
 });
@@ -327,6 +351,15 @@ router.get(
       res.json({ success: true, data: { total, today: todayStats, today_date: today } });
     } catch (err) {
       console.error('call summary failed:', (err as Error).message);
+      if (missingTable(err)) {
+        const today = istToday();
+        res.json({
+          success: true,
+          data: { total: EMPTY_STATS, today: EMPTY_STATS, today_date: today },
+          warning: 'Call history is not available yet.',
+        });
+        return;
+      }
       res.status(500).json({ success: false, error: 'Failed to fetch call summary.' });
     }
   }
@@ -434,6 +467,15 @@ router.get(
       });
     } catch (err) {
       console.error('call history failed:', (err as Error).message);
+      if (missingTable(err)) {
+        res.json({
+          success: true,
+          data: [],
+          pagination: { total: 0, page: 1, limit: 20, totalPages: 0 },
+          warning: 'Call history is not available yet.',
+        });
+        return;
+      }
       res.status(500).json({ success: false, error: 'Failed to fetch call history.' });
     }
   }

@@ -1,30 +1,28 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
 import path from 'path';
-import fs from 'fs';
 import { prisma } from '../config/db.js';
 import { verifyJWT } from '../middleware/auth.middleware.js';
 import { getIO } from '../socket/chat.socket.js';
 import { sendNotification } from '../services/notification.service.js';
 import { recordAuditLog } from '../services/audit.service.js';
+import {
+  ensureDisbursementUploadDirs,
+  getDisbursementWriteDir,
+  resolveDisbursementFilePath,
+} from '../utils/disbursement-uploads.js';
+import { resolveKolkataRange } from '../utils/kolkata-dates.js';
 
 const router = Router();
 router.use(verifyJWT);
 
-// Ensure upload directories exist
-const uploadDirBase = path.resolve(process.cwd(), 'uploads/disbursements');
-const qrUploadDir = path.join(uploadDirBase, 'qr');
-const proofUploadDir = path.join(uploadDirBase, 'proofs');
+ensureDisbursementUploadDirs();
 
-for (const dir of [uploadDirBase, qrUploadDir, proofUploadDir]) {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-}
+const TRACKING_STATUSES = ['ACCEPTED', 'PAID', 'REJECTED'];
 
-// Multer storage configuration
+// Multer storage configuration — new files go to the persistent uploads folder
 const qrStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, qrUploadDir),
+  destination: (_req, _file, cb) => cb(null, getDisbursementWriteDir('qr')),
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname) || '.png';
     const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
@@ -33,7 +31,7 @@ const qrStorage = multer.diskStorage({
 });
 
 const proofStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, proofUploadDir),
+  destination: (_req, _file, cb) => cb(null, getDisbursementWriteDir('proofs')),
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname) || '.png';
     const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
@@ -112,6 +110,7 @@ function formatRequest(r: any, requester?: any, officer?: any) {
     clientRef: r.client_ref,
     upiId: r.upi_id,
     qrCodeUrl: r.qr_code_url,
+    payeePhone: r.payee_phone || null,
     status: r.status,
     rejectionReason: r.rejection_reason,
     paymentProofUrl: r.payment_proof_url,
@@ -119,7 +118,48 @@ function formatRequest(r: any, requester?: any, officer?: any) {
     paidAt: r.paid_at,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
+    acceptedAt: r.status === 'ACCEPTED' || r.status === 'PAID' ? r.updated_at : null,
   };
+}
+
+async function enrichRequest(r: any) {
+  const [reqUser, offUser] = await Promise.all([
+    (prisma as any).staff_users.findUnique({
+      where: { id: r.requester_id },
+      select: { name: true, email: true },
+    }),
+    r.officer_id
+      ? (prisma as any).staff_users.findUnique({
+          where: { id: r.officer_id },
+          select: { name: true, email: true },
+        })
+      : null,
+  ]);
+  return formatRequest(r, reqUser, offUser);
+}
+
+async function syncChatMessage(updated: any, formatted: any) {
+  if (!updated.message_id) return;
+  await (prisma as any).chat_messages
+    .update({
+      where: { id: updated.message_id },
+      data: { content: JSON.stringify(formatted) },
+    })
+    .catch(() => {});
+}
+
+function emitDisbursementUpdated(updated: any, formatted: any) {
+  const io = getIO();
+  if (io && updated.conversation_id) {
+    io.to(`conv:${updated.conversation_id}`).emit('disbursement:updated', {
+      conversationId: updated.conversation_id,
+      messageId: updated.message_id,
+      request: formatted,
+    });
+  }
+  if (io) {
+    io.emit('disbursement:request_updated', { request: formatted });
+  }
 }
 
 // ─── 1. GET /v1/disbursements/officer (Public to authenticated staff) ────────
@@ -155,8 +195,16 @@ router.get('/officer', async (_req: Request, res: Response) => {
 router.post('/requests', uploadQr.single('qrCode'), async (req: Request, res: Response) => {
   try {
     const userId = req.user!.user_id;
-    const { amount, purposeCategory, purposeDescription, clientRef, upiId, conversationId } =
-      req.body;
+    const {
+      amount,
+      purposeCategory,
+      purposeDescription,
+      clientRef,
+      upiId,
+      payeePhone,
+      phoneNumber,
+      conversationId,
+    } = req.body;
 
     const parsedAmount = parseFloat(amount);
     if (isNaN(parsedAmount) || parsedAmount <= 0) {
@@ -170,10 +218,33 @@ router.post('/requests', uploadQr.single('qrCode'), async (req: Request, res: Re
     }
 
     const qrFile = req.file;
-    if (!upiId && !qrFile) {
+    const trimmedUpi = typeof upiId === 'string' ? upiId.trim() : '';
+    const trimmedPhone = String(payeePhone || phoneNumber || '').trim();
+    if (!trimmedUpi && !qrFile && !trimmedPhone) {
       return res.status(400).json({
         success: false,
-        error: 'Please provide either a UPI ID or upload a QR Code image.',
+        error: 'Please provide a UPI ID, upload a QR Code image, or enter a phone number.',
+      });
+    }
+    if (trimmedPhone) {
+      const digits = trimmedPhone.replace(/\D/g, '');
+      if (digits.length < 10 || digits.length > 15) {
+        return res.status(400).json({
+          success: false,
+          error: 'Please enter a valid phone number with 10 to 15 digits.',
+        });
+      }
+    }
+
+    const phoneColumnRows: any[] = await prisma.$queryRawUnsafe(
+      `SHOW COLUMNS FROM disbursement_requests LIKE 'payee_phone'`
+    );
+    const hasPayeePhoneColumn = Array.isArray(phoneColumnRows) && phoneColumnRows.length > 0;
+    if (trimmedPhone && !hasPayeePhoneColumn) {
+      return res.status(400).json({
+        success: false,
+        error:
+          'Phone number cannot be saved yet. Apply MIGRATION-DISBURSEMENT-PAYEE-PHONE.sql to add the nullable payee_phone column.',
       });
     }
 
@@ -193,8 +264,9 @@ router.post('/requests', uploadQr.single('qrCode'), async (req: Request, res: Re
         purpose_category: purposeCategory,
         purpose_description: purposeDescription,
         client_ref: clientRef || null,
-        upi_id: upiId ? upiId.trim() : null,
+        upi_id: trimmedUpi || null,
         qr_code_url: qrCodeUrl,
+        ...(hasPayeePhoneColumn ? { payee_phone: trimmedPhone || null } : {}),
         status: 'PENDING',
       },
     });
@@ -282,7 +354,7 @@ router.post('/requests', uploadQr.single('qrCode'), async (req: Request, res: Re
         type: 'disbursement_request',
         title: `Payment Request: ₹${parsedAmount}`,
         message: `${requester?.name || 'Staff'} requested ₹${parsedAmount} for ${purposeCategory} (${clientRef || 'General'}).`,
-        redirectUrl: `/crm/chat`,
+        redirectUrl: `/crm/disbursements`,
       });
     }
 
@@ -305,13 +377,66 @@ router.get('/requests', async (req: Request, res: Response) => {
     const active = await getActiveAccountsOfficer();
     const isOfficer = active?.wallet?.officer_id === userId;
 
-    const { status, limit = '50', page = '1' } = req.query;
-    const take = Math.min(parseInt(limit as string, 10) || 50, 100);
+    const {
+      status,
+      limit = '50',
+      page = '1',
+      period,
+      from,
+      to,
+      q,
+      search,
+      scope,
+    } = req.query;
+    const take = Math.min(parseInt(limit as string, 10) || 50, 200);
     const skip = ((parseInt(page as string, 10) || 1) - 1) * take;
+    const searchTerm = String(q || search || '').trim();
+    const trackingScope = String(scope || '').toLowerCase() === 'tracking';
 
     const where: any = {};
-    if (status && status !== 'ALL') {
-      where.status = String(status).toUpperCase();
+    const statusValue = status ? String(status).toUpperCase() : '';
+    if (statusValue && statusValue !== 'ALL') {
+      where.status = statusValue;
+    } else if (trackingScope) {
+      where.status = { in: TRACKING_STATUSES };
+    }
+
+    const range = resolveKolkataRange({
+      period: period ? String(period) : undefined,
+      from: from ? String(from) : undefined,
+      to: to ? String(to) : undefined,
+    });
+    if (range.from || range.to) {
+      const dateFilter: any = {};
+      if (range.from) dateFilter.gte = range.from;
+      if (range.to) dateFilter.lte = range.to;
+      // Match request date, last update (accept/reject), or payment date so
+      // day/week/month tracking stays accurate without an accepted_at column.
+      where.OR = [{ created_at: dateFilter }, { updated_at: dateFilter }, { paid_at: dateFilter }];
+    }
+
+    if (searchTerm) {
+      const matchingStaff = await (prisma as any).staff_users.findMany({
+        where: {
+          OR: [{ name: { contains: searchTerm } }, { email: { contains: searchTerm } }],
+        },
+        select: { id: true },
+        take: 50,
+      });
+      const staffIds = matchingStaff.map((s: any) => s.id);
+      const searchOr: any[] = [
+        { request_code: { contains: searchTerm } },
+        { purpose_category: { contains: searchTerm } },
+        { purpose_description: { contains: searchTerm } },
+        { client_ref: { contains: searchTerm } },
+        { utr_number: { contains: searchTerm } },
+        { upi_id: { contains: searchTerm } },
+        { payee_phone: { contains: searchTerm } },
+      ];
+      if (staffIds.length) {
+        searchOr.push({ requester_id: { in: staffIds } });
+      }
+      where.AND = [...(where.AND || []), { OR: searchOr }];
     }
 
     // Role-based visibility scoping:
@@ -320,7 +445,7 @@ router.get('/requests', async (req: Request, res: Response) => {
       where.requester_id = userId;
     }
 
-    const [total, requests] = await Promise.all([
+    const [total, requests, grouped] = await Promise.all([
       (prisma as any).disbursement_requests.count({ where }),
       (prisma as any).disbursement_requests.findMany({
         where,
@@ -328,25 +453,24 @@ router.get('/requests', async (req: Request, res: Response) => {
         skip,
         take,
       }),
+      (prisma as any).disbursement_requests.groupBy({
+        by: ['status'],
+        where,
+        _count: { _all: true },
+        _sum: { amount: true },
+      }),
     ]);
 
-    const enriched = await Promise.all(
-      requests.map(async (r: any) => {
-        const [reqUser, offUser] = await Promise.all([
-          (prisma as any).staff_users.findUnique({
-            where: { id: r.requester_id },
-            select: { name: true, email: true },
-          }),
-          r.officer_id
-            ? (prisma as any).staff_users.findUnique({
-                where: { id: r.officer_id },
-                select: { name: true, email: true },
-              })
-            : null,
-        ]);
-        return formatRequest(r, reqUser, offUser);
-      })
-    );
+    const enriched = await Promise.all(requests.map((r: any) => enrichRequest(r)));
+
+    const totalsByStatus: Record<string, { count: number; amount: number }> = {};
+    let totalAmount = 0;
+    for (const row of grouped) {
+      const count = Number(row._count?._all || 0);
+      const amount = Number(row._sum?.amount || 0);
+      totalsByStatus[row.status] = { count, amount };
+      totalAmount += amount;
+    }
 
     res.json({
       success: true,
@@ -357,8 +481,96 @@ router.get('/requests', async (req: Request, res: Response) => {
         limit: take,
         totalPages: Math.ceil(total / take),
       },
+      totals: {
+        count: total,
+        amount: totalAmount,
+        byStatus: totalsByStatus,
+      },
+      range: {
+        period: range.period,
+        from: range.fromYmd,
+        to: range.toYmd,
+        timezone: 'Asia/Kolkata',
+      },
     });
   } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ─── 3b. POST /v1/disbursements/requests/:id/accept ──────────────────────────
+router.post('/requests/:id/accept', async (req: Request, res: Response) => {
+  try {
+    const requestId = Number(req.params.id);
+    const userId = req.user!.user_id;
+    const userIsAdmin = isAdmin(req.user);
+    const active = await getActiveAccountsOfficer();
+    const isOfficer = active?.wallet?.officer_id === userId;
+
+    if (!userIsAdmin && !isOfficer) {
+      return res.status(403).json({
+        success: false,
+        error: 'Only the designated Accounts Officer or Admin can accept payment requests.',
+      });
+    }
+
+    const requestRecord = await (prisma as any).disbursement_requests.findUnique({
+      where: { id: requestId },
+    });
+
+    if (!requestRecord) {
+      return res.status(404).json({ success: false, error: 'Disbursement request not found.' });
+    }
+
+    if (requestRecord.status !== 'PENDING') {
+      return res.status(400).json({
+        success: false,
+        error: `Only pending requests can be accepted. Current status: ${requestRecord.status}.`,
+      });
+    }
+
+    const updated = await (prisma as any).disbursement_requests.update({
+      where: { id: requestId },
+      data: {
+        status: 'ACCEPTED',
+        officer_id: userId,
+        rejection_reason: null,
+        updated_at: new Date(),
+      },
+    });
+
+    const formatted = await enrichRequest(updated);
+    await syncChatMessage(updated, formatted);
+    emitDisbursementUpdated(updated, formatted);
+
+    await sendNotification({
+      userId: updated.requester_id,
+      type: 'disbursement_accepted',
+      title: `Payment Request Accepted (${updated.request_code})`,
+      message: `Accounts accepted your request for ₹${Number(updated.amount).toLocaleString('en-IN')}. Payment will be recorded with a UTR.`,
+      redirectUrl: `/crm/chat`,
+    });
+
+    await recordAuditLog({
+      actorId: userId,
+      actorEmail: req.user!.email,
+      actorRole: userIsAdmin ? 'Admin' : 'Accounts Officer',
+      action: 'DISBURSEMENT_ACCEPTED',
+      resource: 'disbursement_requests',
+      resourceId: String(updated.id),
+      payload: {
+        amount: Number(updated.amount),
+        requestCode: updated.request_code,
+      },
+    });
+
+    res.json({
+      success: true,
+      data: formatted,
+      message: 'Request accepted. Record the UTR after you pay.',
+    });
+  } catch (err: any) {
+    console.error('Accept disbursement error:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -384,14 +596,13 @@ router.post(
       }
 
       const proofFile = req.file;
-      if (!proofFile) {
+      const utrNumber = String(req.body?.utrNumber || '').trim();
+      if (!utrNumber) {
         return res.status(400).json({
           success: false,
-          error: 'Mandatory payment proof screenshot is required to mark as paid.',
+          error: 'UTR / transaction reference number is required to mark this request as paid.',
         });
       }
-
-      const { utrNumber, notes } = req.body;
 
       const requestRecord = await (prisma as any).disbursement_requests.findUnique({
         where: { id: requestId },
@@ -405,6 +616,16 @@ router.post(
         return res
           .status(400)
           .json({ success: false, error: 'This request has already been paid.' });
+      }
+
+      if (requestRecord.status !== 'ACCEPTED') {
+        return res.status(400).json({
+          success: false,
+          error:
+            requestRecord.status === 'PENDING'
+              ? 'Accept this request first. After accept, record the payment with a UTR.'
+              : `This request cannot be paid because its status is ${requestRecord.status}.`,
+        });
       }
 
       // Check Accounts Officer Wallet balance
@@ -425,74 +646,61 @@ router.post(
       if (currentBalance < reqAmount) {
         return res.status(400).json({
           success: false,
-          error: `Insufficient Accounts Float Balance! Available: ₹${currentBalance.toLocaleString('en-IN')}, Required: ₹${reqAmount.toLocaleString('en-IN')}. Please contact Admin to Top Up.`,
+          error: `Insufficient Accounts Float Balance. Available: ₹${currentBalance.toLocaleString('en-IN')}. Required: ₹${reqAmount.toLocaleString('en-IN')}. Ask Admin to top up the Accounts float before recording this payment.`,
           currentBalance,
           requiredAmount: reqAmount,
         });
       }
 
-      const proofUrl = `/v1/disbursements/files/proofs/${proofFile.filename}`;
+      const proofUrl = proofFile ? `/v1/disbursements/files/proofs/${proofFile.filename}` : null;
       const newBalance = currentBalance - reqAmount;
       const newTotalDisbursed = Number(wallet.total_disbursed) + reqAmount;
 
-      // Deduct float balance
-      await (prisma as any).disbursement_wallets.update({
-        where: { id: wallet.id },
-        data: {
-          balance: newBalance,
-          total_disbursed: newTotalDisbursed,
-          updated_at: new Date(),
-        },
-      });
-
-      // Update request
-      const updated = await (prisma as any).disbursement_requests.update({
-        where: { id: requestId },
-        data: {
-          status: 'PAID',
-          officer_id: userId,
-          payment_proof_url: proofUrl,
-          utr_number: utrNumber ? utrNumber.trim() : null,
-          rejection_reason: null,
-          paid_at: new Date(),
-          updated_at: new Date(),
-        },
-      });
-
-      const [requester, officer] = await Promise.all([
-        (prisma as any).staff_users.findUnique({
-          where: { id: updated.requester_id },
-          select: { name: true, email: true },
-        }),
-        (prisma as any).staff_users.findUnique({
-          where: { id: userId },
-          select: { name: true, email: true },
-        }),
-      ]);
-
-      const formatted = formatRequest(updated, requester, officer);
-
-      // Update chat message content if linked
-      if (updated.message_id) {
-        await (prisma as any).chat_messages
-          .update({
-            where: { id: updated.message_id },
-            data: { content: JSON.stringify(formatted) },
-          })
-          .catch(() => {});
-      }
-
-      // Socket broadcasts
-      const io = getIO();
-      if (io) {
-        if (updated.conversation_id) {
-          io.to(`conv:${updated.conversation_id}`).emit('disbursement:updated', {
-            conversationId: updated.conversation_id,
-            messageId: updated.message_id,
-            request: formatted,
-          });
+      const updated = await (prisma as any).$transaction(async (tx: any) => {
+        const fresh = await tx.disbursement_requests.findUnique({ where: { id: requestId } });
+        if (!fresh || fresh.status !== 'ACCEPTED') {
+          throw new Error('This request is no longer accepted, so payment cannot be recorded.');
+        }
+        const freshWallet = await tx.disbursement_wallets.findFirst({ where: { is_active: true } });
+        if (!freshWallet) {
+          throw new Error('No active disbursement wallet found. Please ask Admin to initialize float.');
+        }
+        const freshBalance = Number(freshWallet.balance);
+        if (freshBalance < reqAmount) {
+          throw new Error(
+            `Insufficient Accounts Float Balance. Available: ₹${freshBalance.toLocaleString('en-IN')}. Required: ₹${reqAmount.toLocaleString('en-IN')}. Ask Admin to top up the Accounts float before recording this payment.`
+          );
         }
 
+        await tx.disbursement_wallets.update({
+          where: { id: freshWallet.id },
+          data: {
+            balance: freshBalance - reqAmount,
+            total_disbursed: Number(freshWallet.total_disbursed) + reqAmount,
+            updated_at: new Date(),
+          },
+        });
+
+        return tx.disbursement_requests.update({
+          where: { id: requestId },
+          data: {
+            status: 'PAID',
+            officer_id: userId,
+            payment_proof_url: proofUrl,
+            utr_number: utrNumber,
+            rejection_reason: null,
+            paid_at: new Date(),
+            updated_at: new Date(),
+          },
+        });
+      });
+
+      const formatted = await enrichRequest(updated);
+      await syncChatMessage(updated, formatted);
+      emitDisbursementUpdated(updated, formatted);
+
+      const io = getIO();
+      if (io) {
         io.emit('disbursement:wallet_updated', {
           walletId: wallet.id,
           newBalance,
@@ -500,12 +708,11 @@ router.post(
         });
       }
 
-      // Notify staff requester
       await sendNotification({
         userId: updated.requester_id,
         type: 'disbursement_paid',
         title: `Payment Disbursed: ₹${reqAmount}`,
-        message: `Accounts Officer has paid ₹${reqAmount} for ${updated.purpose_category} (${updated.request_code}). Payment proof attached.`,
+        message: `Accounts Officer has paid ₹${reqAmount} for ${updated.purpose_category} (${updated.request_code}). UTR: ${utrNumber}.`,
         redirectUrl: `/crm/chat`,
       });
 
@@ -519,7 +726,7 @@ router.post(
         payload: {
           amount: reqAmount,
           requestCode: updated.request_code,
-          utrNumber: utrNumber || null,
+          utrNumber,
           newBalance,
         },
       });
@@ -532,7 +739,9 @@ router.post(
       });
     } catch (err: any) {
       console.error('Fulfill payment error:', err);
-      res.status(500).json({ success: false, error: err.message });
+      const message = err.message || 'Failed to record payment.';
+      const status = /Insufficient|no longer accepted|wallet/i.test(message) ? 400 : 500;
+      res.status(status).json({ success: false, error: message });
     }
   }
 );
@@ -567,45 +776,64 @@ router.post('/requests/:id/reject', async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, error: 'Request not found.' });
     }
 
-    const updated = await (prisma as any).disbursement_requests.update({
-      where: { id: requestId },
-      data: {
-        status: 'REJECTED',
-        rejection_reason: reason.trim(),
-        officer_id: userId,
-        updated_at: new Date(),
-      },
-    });
-
-    const [requester, officer] = await Promise.all([
-      (prisma as any).staff_users.findUnique({
-        where: { id: updated.requester_id },
-        select: { name: true, email: true },
-      }),
-      (prisma as any).staff_users.findUnique({
-        where: { id: userId },
-        select: { name: true, email: true },
-      }),
-    ]);
-
-    const formatted = formatRequest(updated, requester, officer);
-
-    if (updated.message_id) {
-      await (prisma as any).chat_messages
-        .update({
-          where: { id: updated.message_id },
-          data: { content: JSON.stringify(formatted) },
-        })
-        .catch(() => {});
+    if (requestRecord.status === 'REJECTED') {
+      return res.status(400).json({ success: false, error: 'This request is already rejected.' });
     }
 
-    const io = getIO();
-    if (io && updated.conversation_id) {
-      io.to(`conv:${updated.conversation_id}`).emit('disbursement:updated', {
-        conversationId: updated.conversation_id,
-        messageId: updated.message_id,
-        request: formatted,
+    const previousStatus = requestRecord.status;
+    const reqAmount = Number(requestRecord.amount);
+    let refundedBalance: number | null = null;
+
+    const updated = await (prisma as any).$transaction(async (tx: any) => {
+      const fresh = await tx.disbursement_requests.findUnique({ where: { id: requestId } });
+      if (!fresh) throw new Error('Request not found.');
+      if (fresh.status === 'REJECTED') throw new Error('This request is already rejected.');
+
+      if (fresh.status === 'PAID') {
+        const wallet = await tx.disbursement_wallets.findFirst({ where: { is_active: true } });
+        if (!wallet) {
+          throw new Error(
+            'Cannot refund this paid request because no active disbursement wallet was found.'
+          );
+        }
+        const newBalance = Number(wallet.balance) + reqAmount;
+        const newTotalDisbursed = Math.max(0, Number(wallet.total_disbursed) - reqAmount);
+        await tx.disbursement_wallets.update({
+          where: { id: wallet.id },
+          data: {
+            balance: newBalance,
+            total_disbursed: newTotalDisbursed,
+            updated_at: new Date(),
+          },
+        });
+        refundedBalance = newBalance;
+      }
+
+      return tx.disbursement_requests.update({
+        where: { id: requestId },
+        data: {
+          status: 'REJECTED',
+          rejection_reason: reason.trim(),
+          officer_id: userId,
+          updated_at: new Date(),
+        },
       });
+    });
+
+    const formatted = await enrichRequest(updated);
+    await syncChatMessage(updated, formatted);
+    emitDisbursementUpdated(updated, formatted);
+
+    if (previousStatus === 'PAID' && refundedBalance !== null) {
+      const io = getIO();
+      const activeWallet = await getActiveAccountsOfficer();
+      if (io && activeWallet?.wallet) {
+        io.emit('disbursement:wallet_updated', {
+          walletId: activeWallet.wallet.id,
+          newBalance: refundedBalance,
+          officerId: activeWallet.wallet.officer_id,
+        });
+      }
     }
 
     await sendNotification({
@@ -616,9 +844,37 @@ router.post('/requests/:id/reject', async (req: Request, res: Response) => {
       redirectUrl: `/crm/chat`,
     });
 
-    res.json({ success: true, data: formatted, message: 'Request marked as rejected.' });
+    await recordAuditLog({
+      actorId: userId,
+      actorEmail: req.user!.email,
+      actorRole: userIsAdmin ? 'Admin' : 'Accounts Officer',
+      action: previousStatus === 'PAID' ? 'DISBURSEMENT_PAID_REJECTED' : 'DISBURSEMENT_REJECTED',
+      resource: 'disbursement_requests',
+      resourceId: String(updated.id),
+      payload: {
+        amount: reqAmount,
+        requestCode: updated.request_code,
+        previousStatus,
+        reason: reason.trim(),
+        refunded: previousStatus === 'PAID',
+        refundedBalance,
+      },
+    });
+
+    res.json({
+      success: true,
+      data: formatted,
+      refunded: previousStatus === 'PAID',
+      remainingBalance: refundedBalance,
+      message:
+        previousStatus === 'PAID'
+          ? `Paid request rejected. ₹${reqAmount.toLocaleString('en-IN')} was returned to the Accounts float.`
+          : 'Request marked as rejected.',
+    });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    const message = err.message || 'Failed to reject request.';
+    const status = /already rejected|wallet|not found/i.test(message) ? 400 : 500;
+    res.status(status).json({ success: false, error: message });
   }
 });
 
@@ -772,7 +1028,7 @@ router.post('/topup', async (req: Request, res: Response) => {
       type: 'float_topup',
       title: `Float Topped Up: +₹${parsedAmount.toLocaleString('en-IN')}`,
       message: `Admin has deposited ₹${parsedAmount.toLocaleString('en-IN')} into your disbursement account. New balance: ₹${newBalance.toLocaleString('en-IN')}.`,
-      redirectUrl: `/crm/chat`,
+      redirectUrl: `/crm/disbursements`,
     });
 
     await recordAuditLog({
@@ -890,16 +1146,16 @@ router.post('/assign-officer', async (req: Request, res: Response) => {
 
 // ─── 9. File Streaming Endpoints (QR codes and payment proofs) ─────────────────
 router.get('/files/qr/:filename', (req: Request, res: Response) => {
-  const filePath = path.join(qrUploadDir, path.basename(req.params.filename));
-  if (!fs.existsSync(filePath)) {
+  const filePath = resolveDisbursementFilePath('qr', req.params.filename);
+  if (!filePath) {
     return res.status(404).json({ success: false, error: 'QR image not found.' });
   }
   res.sendFile(filePath);
 });
 
 router.get('/files/proofs/:filename', (req: Request, res: Response) => {
-  const filePath = path.join(proofUploadDir, path.basename(req.params.filename));
-  if (!fs.existsSync(filePath)) {
+  const filePath = resolveDisbursementFilePath('proofs', req.params.filename);
+  if (!filePath) {
     return res.status(404).json({ success: false, error: 'Payment proof not found.' });
   }
   res.sendFile(filePath);

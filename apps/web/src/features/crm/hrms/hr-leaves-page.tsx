@@ -8,6 +8,67 @@ import { CrmModal } from '@/components/ui/crm-modal';
 
 type St = 'pending' | 'approved' | 'rejected' | 'cancelled' | '';
 
+function LeaveQuotas() {
+  const [types, setTypes] = useState<{ key: string; label: string; annual_quota: number | null }[]>(
+    []
+  );
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const toast = useToast();
+  useEffect(() => {
+    api<{ data: { key: string; label: string; annual_quota: number | null; enforced: boolean }[] }>(
+      '/v1/crm/hrms/leave-types'
+    )
+      .then((r) => {
+        setTypes(r.data.filter((t) => t.enforced !== false));
+        const next: Record<string, string> = {};
+        for (const t of r.data) next[t.key] = t.annual_quota == null ? '' : String(t.annual_quota);
+        setDraft(next);
+      })
+      .catch(() => undefined);
+  }, []);
+  if (!types.length) return null;
+  const save = async (key: string) => {
+    const raw = draft[key]?.trim() ?? '';
+    try {
+      await api(`/v1/crm/hrms/leave-types/${key}`, {
+        method: 'PATCH',
+        body: { annual_quota: raw === '' ? null : Number(raw) },
+      });
+      toast.ok(`${key} quota saved`);
+    } catch (e: any) {
+      toast.err(e.message);
+    }
+  };
+  return (
+    <Card title="Yearly quotas" icon={<Plane className="w-4 h-4" />}>
+      <p className="text-[11px] text-slate-500 mb-3">
+        Empty means unlimited. A request that would go past the remaining balance is blocked.
+        Pending requests already reserve days.
+      </p>
+      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">
+        {types.map((t) => (
+          <label key={t.key} className="flex items-end gap-2">
+            <span className="flex-1">
+              <span className={labelCls}>{t.label}</span>
+              <input
+                className={inputCls}
+                inputMode="decimal"
+                placeholder="Unlimited"
+                value={draft[t.key] ?? ''}
+                onChange={(e) => setDraft({ ...draft, [t.key]: e.target.value })}
+              />
+            </span>
+            <button className="btn-outline btn-sm" onClick={() => save(t.key)}>
+              Save
+            </button>
+          </label>
+        ))}
+      </div>
+      {toast.node}
+    </Card>
+  );
+}
+
 export default function HrLeavesPage() {
   const [status, setStatus] = useState<St>('pending');
   const [d, setD] = useState<{
@@ -66,8 +127,9 @@ export default function HrLeavesPage() {
       <PageHeader
         icon={<Plane className="w-5 h-5" />}
         title="Leave Approvals"
-        subtitle="Staff apply from My Profile. Approving marks the days as leave on the attendance sheet."
+        subtitle="Approving marks the days and moves them from pending into used balance."
       />
+      <LeaveQuotas />
       {d && !d.tables_ready && (
         <Notice>The HR tables are not added yet — leave requests are switched off.</Notice>
       )}

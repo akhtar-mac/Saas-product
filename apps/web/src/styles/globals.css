@@ -254,6 +254,14 @@
   overflow: hidden !important;
 }
 
+/* Modals that opt into scrolling keep vertical scroll — the overflow:hidden
+   above is only for rounded-corner clipping on non-scrollable panels */
+.fixed.inset-0.z-50 > div[class*='bg-white'][class*='overflow-y-auto'],
+.fixed.inset-0.z-50 > div[class*='bg-[#FFFDF9]'][class*='overflow-y-auto'],
+.fixed.inset-0.z-50 > div[class*='bg-white'][class*='overflow-auto'] {
+  overflow-y: auto !important;
+}
+
 /* Signature strip — skipped if the panel already has an explicit bg-multicolor child */
 .fixed.inset-0.z-50 > div[class*='bg-white'][class*='rounded-']:not(:has(> .bg-multicolor))::before,
 .fixed.inset-0.z-50
@@ -1409,4 +1417,66 @@ table thead th {
   cursor: pointer;
   border: 3px solid #ffffff;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+}
+
+/* Global Print Styles */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 6mm 8mm;
+  }
+
+  .no-print,
+  aside,
+  header,
+  nav,
+  footer,
+  aside.no-print,
+  header.no-print,
+  #sidebar-toggle-btn,
+  .crm-shell > aside,
+  .crm-shell header,
+  html > *:not(body),
+  body > *:not(#root) {
+    display: none !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    width: 0 !important;
+    height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: hidden !important;
+  }
+
+  html,
+  body,
+  .crm-shell,
+  .crm-shell main,
+  .crm-shell main .bg-white {
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  * {
+    scrollbar-width: none !important;
+  }
+  *::-webkit-scrollbar {
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
+  }
 }

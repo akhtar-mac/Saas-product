@@ -4,10 +4,12 @@ import { ShieldCheck, Lock, Mail, ArrowRight, Eye, EyeOff } from 'lucide-react';
 import { useAuthStore } from '@/store/auth-store';
 import { RoleType } from '@etaxwala/types';
 import { API_BASE_URL } from '@/lib/api-base';
+import { BrandMark, useBrand } from '@/lib/branding';
 
 const API_BASE = API_BASE_URL;
 
 export default function CrmLoginPage() {
+  const brand = useBrand();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -67,7 +69,7 @@ export default function CrmLoginPage() {
           role: roleMap[user.role_name] || RoleType.SALES_EMPLOYEE,
           roles: mappedRoles,
           roleIds: Array.isArray(user.role_ids) ? user.role_ids : [user.role_id || 7],
-          companyId: 'etaxwala',
+          companyId: 'tenant',
           status: 1,
           isOnline: true,
           lastLoginAt: new Date().toISOString(),
@@ -109,7 +111,7 @@ export default function CrmLoginPage() {
         {/* Logo */}
         <div className="absolute top-8 left-10">
           <Link to="/">
-            <img src="/logo_black.png" alt="ETaxwala" className="h-9 w-auto" />
+            <BrandMark className="h-9" />
           </Link>
         </div>
 
@@ -117,7 +119,7 @@ export default function CrmLoginPage() {
         <div className="w-full max-w-xs mx-auto">
           <img
             src="/staff_login_illus.jpg"
-            alt="ETaxwala CRM Dashboard"
+            alt={`${brand.companyName} CRM`}
             className="w-full rounded-3xl shadow-2xl object-cover"
             style={{ aspectRatio: '3/4' }}
           />
@@ -133,7 +135,7 @@ export default function CrmLoginPage() {
           </p>
           <div className="mt-4 inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-700">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            Live DB: 66 Tables Active
+            Tenant workspace ready
           </div>
         </div>
       </div>
@@ -144,7 +146,7 @@ export default function CrmLoginPage() {
           {/* Mobile logo */}
           <div className="lg:hidden">
             <Link to="/">
-              <img src="/logo_black.png" alt="ETaxwala" className="h-9 w-auto" />
+              <BrandMark className="h-9" />
             </Link>
           </div>
 
@@ -171,7 +173,7 @@ export default function CrmLoginPage() {
                   <Mail className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
                   <input
                     type="email"
-                    placeholder="admin@etaxwala.com"
+                    placeholder="admin@demo.crm.local"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     className="w-full pl-10 pr-4 py-3 rounded-xl border border-[#EAE6DD] text-sm text-slate-900 focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all bg-white"

@@ -4,11 +4,14 @@
  * Dates DD-MM-YYYY, times IST.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { BrandMark } from '@/lib/branding';
 import {
   BadgeCheck,
   CalendarCheck2,
   CalendarDays,
   Camera,
+  FileBadge,
   Clock3,
   Contact as IdCard,
   Lock,
@@ -57,8 +60,9 @@ import {
   useToast,
 } from './hrms-ui';
 import { CrmModal } from '@/components/ui/crm-modal';
+import DocumentWallet from './document-wallet';
 
-type TabKey = 'card' | 'attendance' | 'leave' | 'holidays';
+type TabKey = 'card' | 'attendance' | 'leave' | 'holidays' | 'documents';
 
 const Field = ({ label, value }: { label: string; value?: React.ReactNode }) => (
   <div>
@@ -87,7 +91,7 @@ function IdCardView({
       <div className="bg-[#003a66] px-4 pt-3 pb-12 text-white relative">
         <div className="flex items-center justify-between">
           <div className="bg-white/95 rounded-md px-2 py-1">
-            <img src="/logo_black.png" alt="ETaxwala" className="h-5 w-auto" />
+            <BrandMark className="h-5" />
           </div>
           <span className="text-[9.5px] font-bold tracking-[0.18em] uppercase text-white/80">
             Staff ID
@@ -141,6 +145,7 @@ function IdCardView({
         <div className="mt-3 w-full grid grid-cols-2 gap-x-3 gap-y-2.5 bg-[#F7F6F2] border border-[#EFECE6] rounded-xl p-3">
           <Field label="Employee ID" value={p.employee_code || 'Not assigned'} />
           <Field label="Joined" value={ddmmyyyy(p.joining_date)} />
+          <Field label="Date of exit" value={ddmmyyyy(p.exit_date)} />
           <Field
             label="Shift (IST)"
             value={
@@ -340,6 +345,7 @@ function DetailsCard({ me, onSaved }: { me: MeResponse; onSaved: (p: StaffProfil
             value={p.employment_type ? EMPLOYMENT_TYPES[p.employment_type] : null}
           />
           <Field label="Joining date" value={ddmmyyyy(p.joining_date)} />
+          <Field label="Date of exit" value={ddmmyyyy(p.exit_date)} />
           <Field label="Work location" value={p.work_location} />
           <Field label="Weekly off" value={p.weekly_off_days.join(', ')} />
           <Field label="Late after" value={`${p.late_grace_minutes} min grace`} />
@@ -467,7 +473,7 @@ function MyAttendance({ me }: { me: MeResponse }) {
             label="Present days"
             value={s.present_days}
             tone="emerald"
-            sub={`${s.counts.present} on time · ${s.counts.wfh} WFH`}
+            sub={`${s.counts.present} on time`}
           />
           <StatTile
             label="Late"
@@ -569,11 +575,37 @@ function LeaveTab({ me, toast }: { me: MeResponse; toast: ReturnType<typeof useT
   };
   const [f, setF] = useState(blank);
   const [err, setErr] = useState('');
+  const [preview, setPreview] = useState<{
+    ok: boolean;
+    error: string | null;
+    days: number;
+    remaining: number | null;
+  } | null>(null);
   const [saving, setSaving] = useState(false);
   const load = useCallback(() => {
     api<{ data: any }>('/v1/crm/profile/me/leaves').then((r) => setD(r.data));
   }, []);
   useEffect(load, [load]);
+  useEffect(() => {
+    if (!open) return;
+    const handle = window.setTimeout(() => {
+      api<{ data: { ok: boolean; error: string | null; days: number; remaining: number | null } }>(
+        '/v1/crm/profile/me/leaves/preview',
+        {
+          method: 'POST',
+          body: {
+            ...f,
+            reason: f.reason.trim().length >= 3 ? f.reason : 'Checking balance',
+            to_date: f.is_half_day ? f.from_date : f.to_date,
+            half_day_slot: f.is_half_day ? f.half_day_slot : null,
+          },
+        }
+      )
+        .then((r) => setPreview(r.data))
+        .catch((e) => setPreview({ ok: false, error: e.message, days: 0, remaining: null }));
+    }, 250);
+    return () => window.clearTimeout(handle);
+  }, [open, f]);
   const submit = async () => {
     setSaving(true);
     setErr('');
@@ -630,8 +662,12 @@ function LeaveTab({ me, toast }: { me: MeResponse; toast: ReturnType<typeof useT
               key={b.key}
               label={b.label}
               tone={b.key === 'CL' ? 'navy' : b.key === 'SL' ? 'sky' : 'slate'}
-              value={b.used}
-              sub={`day(s) used in ${d.year}`}
+              value={b.allocated == null ? b.used : (b.remaining ?? 0)}
+              sub={
+                b.allocated == null
+                  ? `${b.used} used in ${d.year}`
+                  : `${b.remaining ?? 0} left · ${b.used} used · ${b.pending || 0} pending`
+              }
             />
           ))}
         </div>
@@ -780,7 +816,15 @@ function LeaveTab({ me, toast }: { me: MeResponse; toast: ReturnType<typeof useT
           </label>
           <p className="text-[10.5px] text-slate-400">
             Week offs and holidays inside the dates are not counted.
+            {preview
+              ? preview.ok
+                ? ` ${preview.days} day(s) will be used${preview.remaining == null ? '' : `, ${preview.remaining} will remain`}.`
+                : ''
+              : ''}
           </p>
+          {preview && !preview.ok && preview.error && (
+            <p className="text-xs text-rose-600">{preview.error}</p>
+          )}
           {err && <p className="text-xs text-rose-600">{err}</p>}
           <div className="flex justify-end gap-2 pt-1">
             <button className="btn-outline btn-sm" onClick={() => setOpen(false)}>
@@ -788,7 +832,7 @@ function LeaveTab({ me, toast }: { me: MeResponse; toast: ReturnType<typeof useT
             </button>
             <button
               className="btn-multicolor btn-sm inline-flex items-center gap-1.5"
-              disabled={saving}
+              disabled={saving || preview?.ok === false}
               onClick={submit}
             >
               <Send className="w-3.5 h-3.5" /> {saving ? 'Sending…' : 'Send to HR'}
@@ -878,13 +922,181 @@ function HolidaysTab() {
   );
 }
 
+// ─── Photo adjust (square crop, zoom, drag) ──────────────────────────────────
+const PHOTO_VIEW = 280;
+const PHOTO_OUT = 512;
+
+function PhotoAdjustModal({
+  file,
+  busy,
+  onClose,
+  onConfirm,
+}: {
+  file: File | null;
+  busy: boolean;
+  onClose: () => void;
+  onConfirm: (f: File) => void;
+}) {
+  const [img, setImg] = useState<HTMLImageElement | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [off, setOff] = useState({ x: 0, y: 0 });
+  const drag = useRef<{ px: number; py: number; ox: number; oy: number } | null>(null);
+  const url = useMemo(() => (file ? URL.createObjectURL(file) : null), [file]);
+
+  useEffect(() => {
+    setImg(null);
+    setZoom(1);
+    setOff({ x: 0, y: 0 });
+    if (!url) return;
+    const im = new Image();
+    im.onload = () => setImg(im);
+    im.src = url;
+    return () => URL.revokeObjectURL(url);
+  }, [url]);
+
+  const geom = useMemo(() => {
+    if (!img) return null;
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    const cover = Math.max(PHOTO_VIEW / w, PHOTO_VIEW / h);
+    const k = cover * zoom;
+    const dw = w * k;
+    const dh = h * k;
+    const maxX = Math.max(0, (dw - PHOTO_VIEW) / 2);
+    const maxY = Math.max(0, (dh - PHOTO_VIEW) / 2);
+    return { w, h, k, dw, dh, maxX, maxY };
+  }, [img, zoom]);
+
+  useEffect(() => {
+    if (geom)
+      setOff((o) => ({
+        x: Math.max(-geom.maxX, Math.min(geom.maxX, o.x)),
+        y: Math.max(-geom.maxY, Math.min(geom.maxY, o.y)),
+      }));
+  }, [geom?.maxX, geom?.maxY]);
+
+  const clampOff = (x: number, y: number) =>
+    geom
+      ? {
+          x: Math.max(-geom.maxX, Math.min(geom.maxX, x)),
+          y: Math.max(-geom.maxY, Math.min(geom.maxY, y)),
+        }
+      : { x, y };
+
+  const confirm = () => {
+    if (!img || !geom || !file) return;
+    const side = Math.min(PHOTO_VIEW / geom.k, img.naturalWidth, img.naturalHeight);
+    const cx = img.naturalWidth / 2 - off.x / geom.k;
+    const cy = img.naturalHeight / 2 - off.y / geom.k;
+    const sx = Math.max(0, Math.min(img.naturalWidth - side, cx - side / 2));
+    const sy = Math.max(0, Math.min(img.naturalHeight - side, cy - side / 2));
+    const canvas = document.createElement('canvas');
+    canvas.width = PHOTO_OUT;
+    canvas.height = PHOTO_OUT;
+    canvas.getContext('2d')!.drawImage(img, sx, sy, side, side, 0, 0, PHOTO_OUT, PHOTO_OUT);
+    canvas.toBlob(
+      (b) => {
+        if (!b) return;
+        onConfirm(new File([b], file.name.replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' }));
+      },
+      'image/jpeg',
+      0.92
+    );
+  };
+
+  return (
+    <CrmModal
+      isOpen={!!file}
+      onClose={onClose}
+      title="Adjust photo"
+      description="Drag to position and use the slider to zoom. The square area is saved."
+      size="sm"
+      icon={<Camera className="w-4 h-4" />}
+    >
+      <div className="p-5 flex flex-col items-center gap-4">
+        <div
+          className="relative w-[280px] h-[280px] rounded-2xl overflow-hidden bg-slate-100 border border-[#E6E3DC] touch-none cursor-grab active:cursor-grabbing select-none"
+          onPointerDown={(e) => {
+            drag.current = { px: e.clientX, py: e.clientY, ox: off.x, oy: off.y };
+            (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            if (!drag.current) return;
+            setOff(
+              clampOff(
+                drag.current.ox + (e.clientX - drag.current.px),
+                drag.current.oy + (e.clientY - drag.current.py)
+              )
+            );
+          }}
+          onPointerUp={() => (drag.current = null)}
+          onPointerCancel={() => (drag.current = null)}
+        >
+          {img && geom ? (
+            <img
+              src={url!}
+              alt=""
+              draggable={false}
+              className="absolute max-w-none"
+              style={{
+                width: geom.dw,
+                height: geom.dh,
+                left: (PHOTO_VIEW - geom.dw) / 2 + off.x,
+                top: (PHOTO_VIEW - geom.dh) / 2 + off.y,
+              }}
+            />
+          ) : (
+            <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-400">
+              Loading…
+            </div>
+          )}
+          <div className="absolute inset-0 rounded-2xl ring-1 ring-inset ring-white/40 pointer-events-none" />
+        </div>
+        <div className="w-full px-2">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500 mb-1">
+            <span>Zoom</span>
+            <span>{Math.round(zoom * 100)}%</span>
+          </div>
+          <input
+            type="range"
+            min={1}
+            max={3}
+            step={0.01}
+            value={zoom}
+            onChange={(e) => setZoom(Number(e.target.value))}
+            className="w-full accent-[#1B365D]"
+          />
+        </div>
+        <div className="flex gap-2 w-full">
+          <button
+            onClick={onClose}
+            disabled={busy}
+            className="flex-1 rounded-xl border border-[#E6E3DC] px-3 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+          >
+            Cancel
+          </button>
+          <button
+            onClick={confirm}
+            disabled={!img || busy}
+            className="flex-1 rounded-xl bg-[#1B365D] px-3 py-2 text-sm font-semibold text-white hover:bg-[#24427a] disabled:opacity-50"
+          >
+            {busy ? 'Uploading…' : 'Save photo'}
+          </button>
+        </div>
+      </div>
+    </CrmModal>
+  );
+}
+
 // ─── Page ────────────────────────────────────────────────────────────────────
 export default function MyProfilePage() {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [err, setErr] = useState('');
   const [tab, setTab] = useState<TabKey>(() => {
     const t = new URLSearchParams(window.location.search).get('tab');
-    return (['card', 'attendance', 'leave', 'holidays'].includes(t || '') ? t : 'card') as TabKey;
+    return (
+      ['card', 'attendance', 'leave', 'holidays', 'documents'].includes(t || '') ? t : 'card'
+    ) as TabKey;
   });
   const toast = useToast();
   const load = useCallback(() => {
@@ -897,12 +1109,21 @@ export default function MyProfilePage() {
     setMe((m) => (m ? { ...m, profile: p } : m));
     if (msg) toast.ok(msg);
   };
-  const onPhoto = async (f: File) => {
+  const [adjustFile, setAdjustFile] = useState<File | null>(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const onPhoto = (f: File) => {
     if (f.size > 2 * 1024 * 1024) return toast.err('Photo is larger than 2 MB.');
+    setAdjustFile(f);
+  };
+  const confirmPhoto = async (f: File) => {
+    setPhotoBusy(true);
     try {
       setProfile(await uploadPhoto('/v1/crm/profile/me/photo', f), 'Photo updated');
+      setAdjustFile(null);
     } catch (e: any) {
       toast.err(e.message);
+    } finally {
+      setPhotoBusy(false);
     }
   };
   const tabs = useMemo(
@@ -918,6 +1139,11 @@ export default function MyProfilePage() {
         icon: <CalendarCheck2 className="w-3.5 h-3.5" />,
       },
       { key: 'leave' as const, label: 'Leave', icon: <Plane className="w-3.5 h-3.5" /> },
+      {
+        key: 'documents' as const,
+        label: 'Documents',
+        icon: <FileBadge className="w-3.5 h-3.5" />,
+      },
       {
         key: 'holidays' as const,
         label: 'Holidays',
@@ -940,6 +1166,14 @@ export default function MyProfilePage() {
             time (IST).
           </>
         }
+        actions={
+          <Link
+            to="/crm/me"
+            className="inline-flex items-center whitespace-nowrap rounded-full bg-[#1E3A8A] px-3 py-1.5 text-xs font-semibold text-white"
+          >
+            Employee workspace
+          </Link>
+        }
       />
       <Tabs tabs={tabs} value={tab} onChange={setTab} />
       {tab === 'card' && (
@@ -959,7 +1193,14 @@ export default function MyProfilePage() {
       )}
       {tab === 'attendance' && <MyAttendance me={me} />}
       {tab === 'leave' && <LeaveTab me={me} toast={toast} />}
+      {tab === 'documents' && <DocumentWallet />}
       {tab === 'holidays' && <HolidaysTab />}
+      <PhotoAdjustModal
+        file={adjustFile}
+        busy={photoBusy}
+        onClose={() => !photoBusy && setAdjustFile(null)}
+        onConfirm={confirmPhoto}
+      />
       {toast.node}
     </div>
   );

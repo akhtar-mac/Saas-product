@@ -3,6 +3,22 @@ import { Link } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import { useAuthStore } from '../../store/auth-store';
 import { API_BASE_URL } from '@/lib/api-base';
+import { ListExportToolbar } from './export/list-export-toolbar';
+import { fetchAllPages, standardCrmColumns } from './export/list-export';
+
+const customerDetailExportColumns = standardCrmColumns<{
+  name?: string;
+  contact?: string;
+  service?: string;
+  added_by_name?: string;
+}>({
+  customerName: (row) => row.name || '',
+  phone: (row) => row.contact || '',
+  taskOrService: (row) => row.service || '',
+  assignedTo: () => '',
+  assignedBy: (row) => row.added_by_name || '',
+  status: () => '',
+});
 
 // Customer Details Page - Customer-centric listing (not order-centric)
 export default function CrmCustomerDetailsPage() {
@@ -42,7 +58,7 @@ export default function CrmCustomerDetailsPage() {
       const data = await response.json();
       if (data.success) {
         setCustomers(data.data);
-        if (data.total) setTotalCount(data.total);
+        if (data.total !== undefined) setTotalCount(Number(data.total));
       }
     } catch (error) {
       console.error('Error fetching customers:', error);
@@ -54,7 +70,10 @@ export default function CrmCustomerDetailsPage() {
 
   const filteredCustomers = customers; // API already filters
 
-  const totalPages = pageSize === -1 ? 1 : Math.ceil(totalCount / pageSize);
+  const showingAll = pageSize < 0;
+  const totalPages = showingAll ? 1 : Math.max(1, Math.ceil(totalCount / Math.max(pageSize, 1)));
+  const rangeStart = totalCount === 0 ? 0 : showingAll ? 1 : (currentPage - 1) * pageSize + 1;
+  const rangeEnd = showingAll ? totalCount : Math.min(currentPage * pageSize, totalCount);
   const displayedCustomers = filteredCustomers;
 
   if (loading && !searchLoading) {
@@ -86,36 +105,48 @@ export default function CrmCustomerDetailsPage() {
         {/* Export Toolbar */}
         <div className="p-3 bg-slate-50/70 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 flex-wrap">
-            <div className="flex items-center gap-1.5 text-xs text-slate-600">
-              <span>Show</span>
-              <select
-                value={pageSize}
-                onChange={(e) => {
-                  setPageSize(Number(e.target.value));
-                  setCurrentPage(1);
-                }}
-                className="bg-white border border-slate-300 rounded px-2 py-1 text-xs font-semibold focus:outline-none"
-              >
-                <option value={10}>10</option>
-                <option value={25}>25</option>
-                <option value={50}>50</option>
-                <option value={100}>100</option>
-                <option value={500}>500</option>
-                <option value={-1}>All ({customers.length})</option>
-              </select>
-            </div>
-
-            <div className="flex items-center gap-1">
-              {['Copy', 'Excel', 'CSV', 'PDF', 'Print'].map((btn) => (
-                <button
-                  key={btn}
-                  onClick={() => alert(`${btn} export executed`)}
-                  className="px-2.5 py-1 text-[11px] font-semibold bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded shadow-2xs"
-                >
-                  {btn}
-                </button>
-              ))}
-            </div>
+            <ListExportToolbar
+              dashboard="customer-details"
+              title="Customer Details"
+              columns={customerDetailExportColumns}
+              pageSize={pageSize}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setCurrentPage(1);
+              }}
+              loadRows={async () => {
+                const searchParam = searchTerm ? `&search=${encodeURIComponent(searchTerm)}` : '';
+                return fetchAllPages<{
+                  name?: string;
+                  contact?: string;
+                  service?: string;
+                  added_by_name?: string;
+                }>({
+                  init: { headers: { Authorization: `Bearer ${staffToken}` } },
+                  urlForPage: (page, limit) =>
+                    `${API_BASE_URL}/v1/crm/customer-details-list?limit=${limit}&page=${page}${searchParam}`,
+                  readPage: (payload) => {
+                    const body = payload as {
+                      success?: boolean;
+                      data?: {
+                        name?: string;
+                        contact?: string;
+                        service?: string;
+                        added_by_name?: string;
+                      }[];
+                      total?: number;
+                      message?: string;
+                    };
+                    if (!body?.success || !Array.isArray(body.data)) {
+                      throw new Error(
+                        body?.message || 'Failed to load customer details for export'
+                      );
+                    }
+                    return { rows: body.data, total: Number(body.total ?? body.data.length) };
+                  },
+                });
+              }}
+            />
           </div>
 
           <div className="flex items-center gap-2">
@@ -123,7 +154,10 @@ export default function CrmCustomerDetailsPage() {
               type="text"
               placeholder="Search Data..."
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+              onChange={(e) => {
+                setSearchTerm(e.target.value);
+                setCurrentPage(1);
+              }}
               className="text-xs bg-white border border-slate-300 rounded px-3 py-1 text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-[#003A66] w-48"
             />
           </div>
@@ -181,7 +215,7 @@ export default function CrmCustomerDetailsPage() {
                       {customer.contact || '-'}
                     </td>
                     <td className="py-2.5 px-3 text-slate-600">{customer.email || '-'}</td>
-                    <td className="py-2.5 px-3 text-slate-600">{customer.password || '-'}</td>
+                    <td className="py-2.5 px-3 text-slate-600">Hidden</td>
                     <td className="py-2.5 px-3 text-slate-600">{customer.state || '-'}</td>
                     <td className="py-2.5 px-3 text-slate-600">{customer.city || '-'}</td>
                     <td className="py-2.5 px-3 text-slate-800 font-medium">
@@ -202,13 +236,12 @@ export default function CrmCustomerDetailsPage() {
         {/* Pagination Bar */}
         <div className="p-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
           <span>
-            Showing {(currentPage - 1) * pageSize + 1} to{' '}
-            {Math.min(currentPage * pageSize, totalCount)} of {totalCount} entries
+            Showing {rangeStart} to {rangeEnd} of {totalCount} entries
           </span>
           <div className="flex items-center gap-1">
             <button
               onClick={() => setCurrentPage(Math.max(1, currentPage - 1))}
-              disabled={currentPage === 1}
+              disabled={currentPage === 1 || showingAll}
               className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Previous
@@ -240,7 +273,7 @@ export default function CrmCustomerDetailsPage() {
             )}
             <button
               onClick={() => setCurrentPage(Math.min(totalPages, currentPage + 1))}
-              disabled={currentPage === totalPages}
+              disabled={currentPage === totalPages || showingAll}
               className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Next

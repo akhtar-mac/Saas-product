@@ -87,7 +87,7 @@ export interface ChatAttachment {
   mimeType: string;
 }
 
-export type DisbursementStatus = 'PENDING' | 'PAID' | 'REJECTED';
+export type DisbursementStatus = 'PENDING' | 'ACCEPTED' | 'PAID' | 'REJECTED';
 
 export type DisbursementCategory =
   | 'CLIENT_REGISTRATION'
@@ -119,11 +119,13 @@ export interface DisbursementRequest {
   clientRef?: string | null;
   upiId?: string | null;
   qrCodeUrl?: string | null;
+  payeePhone?: string | null;
   status: DisbursementStatus;
   rejectionReason?: string | null;
   paymentProofUrl?: string | null;
   utrNumber?: string | null;
   paidAt?: string | null;
+  acceptedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }

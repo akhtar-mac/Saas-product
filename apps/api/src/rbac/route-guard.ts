@@ -123,6 +123,20 @@ export const RULES: Rule[] = [
   C('POST', '/recycle-bin/:id/restore', ['recycle_bin:restore']),
   C('DELETE', '/recycle-bin/:id', ['recycle_bin:purge']),
 
+  // ── Marketing automation (dry-run). The router re-checks paid and webinars.
+  C('GET|POST|PUT|PATCH|DELETE', '/marketing-automation', [
+    'marketing:view',
+    'blogs:manage',
+    'ads:manage',
+    'webinars:manage',
+  ]),
+  C('GET|POST|PUT|PATCH|DELETE', '/marketing-automation/**', [
+    'marketing:view',
+    'blogs:manage',
+    'ads:manage',
+    'webinars:manage',
+  ]),
+
   // ── My Profile (every signed-in staff member, own data only) ─────────────
   C('*', '/profile/**', ['__any']),
 
@@ -137,6 +151,18 @@ export const RULES: Rule[] = [
   C('PATCH|POST', '/hrms/employees/**', ['hr:employees_manage']),
   C('GET', '/hrms/employees/**', ['hr:employees_manage', 'hr:attendance_view']),
   C('GET', '/hrms/employees', ['hr:employees_manage', 'hr:attendance_view']),
+  C('GET', '/hrms/today', ['hr:attendance_view', 'hr:attendance_manage', 'hr:view']),
+  C('GET', '/hrms/shifts', ['hr:employees_manage', 'hr:attendance_view']),
+  C('POST', '/hrms/shifts', ['hr:employees_manage']),
+  C('POST|PATCH|DELETE', '/hrms/shifts/**', ['hr:employees_manage']),
+  C('GET', '/hrms/branches', ['hr:employees_manage', 'hr:attendance_view']),
+  C('POST', '/hrms/branches', ['hr:employees_manage']),
+  C('POST|PATCH|DELETE', '/hrms/branches/**', ['hr:employees_manage']),
+  C('GET', '/hrms/leave-types', ['hr:leaves_approve', 'hr:employees_manage']),
+  C('PATCH', '/hrms/leave-types/**', ['hr:leaves_approve', 'hr:employees_manage']),
+  C('PUT', '/hrms/leave-balances', ['hr:leaves_approve', 'hr:employees_manage']),
+  C('GET', '/hrms/documents', ['hr:employees_manage']),
+  C('POST', '/hrms/documents/**', ['hr:employees_manage']),
   C('GET', '/hrms/overview', [
     'hr:view',
     'hr:attendance_view',
@@ -144,6 +170,17 @@ export const RULES: Rule[] = [
     'hr:leaves_approve',
     'hr:employees_manage',
   ]),
+  C('GET', '/hrms/offices', ['hr:attendance_view', 'hr:attendance_manage', 'hr:employees_manage']),
+  C('POST|PATCH', '/hrms/offices/**', ['hr:attendance_manage', 'hr:employees_manage']),
+  C('POST', '/hrms/offices', ['hr:attendance_manage', 'hr:employees_manage']),
+  C('PUT', '/hrms/staff-branch', ['hr:attendance_manage', 'hr:employees_manage']),
+  C('GET', '/hrms/leave-quotas', ['hr:leaves_approve', 'hr:employees_manage']),
+  C('GET|PUT', '/hrms/leave-quotas/**', ['hr:leaves_approve', 'hr:employees_manage']),
+  C('PUT', '/hrms/leave-quotas', ['hr:leaves_approve']),
+  C('GET', '/hrms/documents', ['hr:employees_manage']),
+  C('GET', '/hrms/documents/**', ['hr:employees_manage']),
+  C('POST', '/hrms/documents/**', ['hr:employees_manage']),
+  C('POST', '/hrms/documents', ['hr:employees_manage']),
   R('GET', '/v1/hr/workforce-summary', ['hr:view', 'hr:attendance_view']),
 
   // ── Dashboard & shared pickers ───────────────────────────────────────────
@@ -170,6 +207,7 @@ export const RULES: Rule[] = [
   C('GET', '/leads', ['leads:view_own', 'leads:view_all'], ownLeads),
   C('GET', '/leads/counts', ['leads:view_own', 'leads:view_all'], ownLeads),
   C('POST', '/leads', ['leads:create']),
+  C('POST', '/leads/import', ['leads:create']),
   C('POST', '/leads/assign', ['leads:assign']),
   C('POST', '/leads/followup', ['leads:edit']),
   C('DELETE', '/leads/:id', ['leads:delete']),
@@ -286,6 +324,10 @@ export const RULES: Rule[] = [
   C('DELETE', '/users/:id', ['users:deactivate']),
   C('GET', '/settings', ['admin:view']),
   C('PUT', '/settings', ['admin:view']),
+  C('POST', '/settings/test', ['admin:view']),
+  C('POST', '/settings/logo', ['admin:view']),
+  C('GET|PUT|POST', '/marketing-automation', ['marketing:view', 'admin:view']),
+  C('GET|PUT|POST', '/marketing-automation/**', ['marketing:view', 'admin:view']),
   C('GET', '/attendance', ['hr:view', 'admin:view', 'hr:attendance_view']),
   C('GET', '/payroll', ['hr:view', 'admin:view']),
   R('GET', '/v1/admin/users', ['users:view']),

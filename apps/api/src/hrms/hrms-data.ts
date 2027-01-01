@@ -9,7 +9,8 @@
  * and falls back to old data / empty results when it does not.
  */
 import { prisma } from '../config/db.js';
-import { hasTable } from '../rbac/schema-features.js';
+import { hasColumn, hasTable } from '../rbac/schema-features.js';
+import { isHiddenStaff } from '../config/hidden-staff.js';
 import { ROLE_BY_ID, USER_TYPE_TO_ROLE } from '../rbac/catalog.js';
 import type { UserSource } from '../rbac/rbac.service.js';
 import {
@@ -49,6 +50,9 @@ export interface Principal {
 }
 export const pkey = (p: Principal) => `${p.source}:${p.id}`;
 
+/** Franchise partners (role 10) are external — excluded from HR staff/attendance lists. */
+export const isFranchisePartner = (s: { role_id: number }) => s.role_id === 10;
+
 export async function canonical(p: Principal): Promise<Principal> {
   if (p.source === 'users') return p;
   try {
@@ -75,6 +79,7 @@ export interface StaffRow {
   role_name: string;
   role_category: string;
   active: boolean;
+  is_online: boolean;
   /** merged: staff_profiles over old profile / staff_users */
   employee_code: string | null;
   designation: string | null;
@@ -82,6 +87,7 @@ export interface StaffRow {
   work_location: string | null;
   employment_type: string | null;
   joining_date: string | null;
+  exit_date: string | null;
   reporting_manager_source: string | null;
   reporting_manager_id: number | null;
   shift_start: string | null;
@@ -106,18 +112,28 @@ export interface StaffRow {
   about: string | null;
   id_card_status: string;
   has_hr_profile: boolean;
+  last_login_at: string | null;
   updated_at: string | null;
 }
 
 const PROFILE_COLS = `sp.user_source, sp.user_id, sp.employee_code, sp.profile_photo, sp.designation,
   sp.department, sp.work_location, sp.employment_type, DATE_FORMAT(sp.joining_date,'%Y-%m-%d') joining_date,
-  sp.reporting_manager_source, sp.reporting_manager_id,
+  sp.reporting_manager_source, sp.reporting_manager_id,`;
+
+const PROFILE_COLS_TAIL = `
   TIME_FORMAT(sp.shift_start,'%H:%i') shift_start, TIME_FORMAT(sp.shift_end,'%H:%i') shift_end,
   sp.shift_locked, DATE_FORMAT(sp.shift_updated_at,'%Y-%m-%dT%H:%i:%sZ') shift_updated_at,
   sp.late_grace_minutes, sp.weekly_off_days, DATE_FORMAT(sp.dob,'%Y-%m-%d') dob, sp.gender,
   sp.blood_group, sp.personal_email, sp.alt_phone, sp.current_address, sp.permanent_address,
   sp.emergency_contact_name, sp.emergency_contact_relation, sp.emergency_contact_phone, sp.about,
   sp.id_card_status, DATE_FORMAT(sp.updated_at,'%Y-%m-%dT%H:%i:%sZ') updated_at`;
+
+async function profileSelectCols() {
+  const exit = (await hasColumn('staff_profiles', 'exit_date'))
+    ? ` DATE_FORMAT(sp.exit_date,'%Y-%m-%d') exit_date,`
+    : '';
+  return `${PROFILE_COLS}${exit}${PROFILE_COLS_TAIL}`;
+}
 
 function photoOf(
   newPhoto: any,
@@ -150,6 +166,7 @@ export async function loadStaff(
 
   const legacy: any[] = await prisma.$queryRawUnsafe(
     `SELECT u.id, u.username AS name, u.email, u.contact AS phone, u.user_type, u.status,
+            u.last_login_at, u.is_online,
             p.profile_photo AS l_photo, p.position AS l_position, DATE_FORMAT(p.dob,'%Y-%m-%d') AS l_dob,
             p.address AS l_address, p.about AS l_about
        FROM users u
@@ -160,8 +177,8 @@ export async function loadStaff(
     ...(onlyUsers || [])
   );
   const staff: any[] = await prisma.$queryRawUnsafe(
-    `SELECT s.id, s.name, s.email, s.phone, s.role_id, s.is_active, s.profile_photo AS l_photo,
-            s.position AS l_position, s.department AS l_department
+    `SELECT s.id, s.name, s.email, s.phone, s.role_id, s.is_active, s.last_login_at, s.is_online,
+            s.profile_photo AS l_photo, s.position AS l_position, s.department AS l_department
        FROM staff_users s
       WHERE NOT EXISTS (SELECT 1 FROM users u WHERE LOWER(u.email) = LOWER(s.email))
         ${opts.includeInactive ? '' : 'AND s.is_active = 1'} ${inList(onlyStaff, 's.id')}
@@ -172,7 +189,7 @@ export async function loadStaff(
   const profiles = new Map<string, any>();
   if (t.profiles) {
     const rows: any[] = await prisma.$queryRawUnsafe(
-      `SELECT ${PROFILE_COLS} FROM staff_profiles sp`
+      `SELECT ${await profileSelectCols()} FROM staff_profiles sp`
     );
     for (const r of rows) profiles.set(`${r.user_source}:${n(r.user_id)}`, r);
   }
@@ -201,12 +218,14 @@ export async function loadStaff(
       role_name: role.name,
       role_category: role.category,
       active,
+      is_online: Boolean(n(r.is_online)),
       employee_code: s(sp?.employee_code),
       designation: s(sp?.designation) || s(r.l_position),
       department: s(sp?.department) || s(r.l_department) || role.category,
       work_location: s(sp?.work_location),
       employment_type: s(sp?.employment_type),
       joining_date: s(sp?.joining_date),
+      exit_date: s(sp?.exit_date),
       reporting_manager_source: s(sp?.reporting_manager_source),
       reporting_manager_id: sp?.reporting_manager_id ? n(sp.reporting_manager_id) : null,
       shift_start: s(sp?.shift_start),
@@ -232,21 +251,37 @@ export async function loadStaff(
       about: s(sp?.about) || s(r.l_about),
       id_card_status: s(sp?.id_card_status) || 'active',
       has_hr_profile: !!sp,
+      last_login_at:
+        r.last_login_at instanceof Date ? r.last_login_at.toISOString() : s(r.last_login_at),
       updated_at: s(sp?.updated_at),
     };
   };
 
   return [
-    ...legacy.map((r) =>
-      build('users', r, USER_TYPE_TO_ROLE[n(r.user_type)] ?? 16, n(r.status) === 1)
-    ),
-    ...staff.map((r) => build('staff_users', r, n(r.role_id), Boolean(n(r.is_active)))),
+    ...legacy
+      .filter((r) => !isHiddenStaff(r.email))
+      .map((r) => build('users', r, USER_TYPE_TO_ROLE[n(r.user_type)] ?? 16, n(r.status) === 1)),
+    ...staff
+      .filter((r) => !isHiddenStaff(r.email))
+      .map((r) => build('staff_users', r, n(r.role_id), Boolean(n(r.is_active)))),
   ];
 }
 
 export async function loadOne(p: Principal): Promise<StaffRow | null> {
   const rows = await loadStaff({ only: [p], includeInactive: true });
-  return rows[0] || null;
+  if (rows[0]) return rows[0];
+  // Demo and imported rows may store staff_users while the live directory is users
+  // (or the reverse). Resolve the twin account by email so leave approval still works.
+  const table = p.source === 'users' ? 'users' : 'staff_users';
+  const emailCol = 'email';
+  const found: any[] = await prisma.$queryRawUnsafe(
+    `SELECT ${emailCol} AS email FROM ${table} WHERE id = ? LIMIT 1`,
+    p.id
+  );
+  const email = found[0]?.email ? String(found[0].email).toLowerCase() : '';
+  if (!email) return null;
+  const twins = await loadStaff({ includeInactive: true });
+  return twins.find((row) => (row.email || '').toLowerCase() === email) || null;
 }
 
 /** Which staff_profiles columns a caller may write (others are ignored). */
@@ -258,6 +293,7 @@ export const PROFILE_WRITABLE = new Set([
   'work_location',
   'employment_type',
   'joining_date',
+  'exit_date',
   'reporting_manager_source',
   'reporting_manager_id',
   'shift_start',

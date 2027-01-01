@@ -18,30 +18,7 @@ import SEO from '@/components/seo';
 import Breadcrumbs from '@/components/breadcrumbs';
 import { analytics } from '@/lib/analytics';
 import { API_BASE_URL } from '@/lib/api-base';
-
-const offices = [
-  {
-    name: 'Corporate Head Office — Chhatrapati Sambhaji Nagar',
-    address:
-      "3rd Floor, Infront of Reliance Digital, Ashoka's Residency, Beed Bypass Rd, Deolai Parisar, CSN, Maharashtra 431001",
-    phone: '+91 70710 70707',
-    email: 'support@etaxwala.com',
-    hours: 'Mon–Sat: 9:30 AM – 7:00 PM IST',
-    isHead: true,
-    mapUrl:
-      'https://maps.google.com/maps?q=Ashoka%27s+Residency+Beed+Bypass+Road+Aurangabad&t=&z=14&ie=UTF8&iwloc=&output=embed',
-  },
-  {
-    name: 'Ambad Commercial Branch — Jalna',
-    address: '150, Jalna Road, beside Bhagwati Traders, Ambad, Maharashtra 431204',
-    phone: '+91 70710 70707',
-    email: 'jalna@etaxwala.com',
-    hours: 'Mon–Sat: 9:30 AM – 6:00 PM IST',
-    isHead: false,
-    mapUrl:
-      'https://maps.google.com/maps?q=150+Jalna+Road+Ambad+Maharashtra&t=&z=14&ie=UTF8&iwloc=&output=embed',
-  },
-];
+import { useBrand } from '@/lib/branding';
 
 const quickLinks = [
   { q: 'Company Registration', href: '/services/registration/private-limited' },
@@ -66,6 +43,20 @@ const API_BASE = API_BASE_URL;
 const CUSTOMER_API = `${API_BASE}/api`;
 
 export default function ContactPage() {
+  const brand = useBrand();
+  const offices = [
+    {
+      name: brand.companyName,
+      address:
+        [brand.address, brand.city, brand.state].filter(Boolean).join(', ') ||
+        'Address is set in Workspace settings',
+      phone: brand.supportPhone || '—',
+      email: brand.supportEmail,
+      hours: brand.workingHours,
+      isHead: true,
+      mapUrl: '',
+    },
+  ];
   const [status, setStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
 
   const {

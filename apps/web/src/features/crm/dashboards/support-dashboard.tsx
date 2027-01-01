@@ -1,189 +1,211 @@
-import React from 'react';
-import { LifeBuoy, CheckCircle2, Clock, AlertCircle } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  Bell,
+  MessageSquare,
+  Fingerprint,
+  Plane,
+  FileText,
+  UserRound,
+  CalendarDays,
+  RefreshCw,
+  ArrowUpRight,
+  Loader2,
+  CheckCircle2,
+} from 'lucide-react';
+import { API_BASE_URL } from '@/lib/api-base';
+import { useAuthStore } from '@/store/auth-store';
+import { EmployeeWorkspaceBar } from './employee-workspace-bar';
 
 export default function SupportDashboard() {
-  const tickets = [
+  const { staffToken, staffUser } = useAuthStore();
+  const staffName = staffUser?.username || (staffUser as any)?.name || 'Staff Member';
+  const [notifications, setNotifications] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/v1/crm/notifications`, {
+        headers: { Authorization: `Bearer ${staffToken}` },
+      });
+      const j = await res.json();
+      if (j?.success && Array.isArray(j.data)) setNotifications(j.data);
+    } catch {
+      /* ignore */
+    } finally {
+      setLoading(false);
+    }
+  }, [staffToken]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const unreadCount = notifications.filter((n) => !n.is_read).length;
+
+  const quickTools = [
     {
-      id: 'TCK-901',
-      client: 'Rajesh Sharma',
-      subject: 'SPICe+ MCA name search update',
-      priority: 'High',
-      status: 'In Progress',
-      created: '20 mins ago',
+      to: '/crm/me/attendance',
+      title: 'Attendance Punch',
+      desc: 'Clock in/out with GPS verification and daily shift timer',
+      icon: Fingerprint,
+      tone: 'bg-blue-50 text-[#1E3A8A]',
     },
     {
-      id: 'TCK-902',
-      client: 'Kavita Sundaram',
-      subject: 'Invoice duplicate copy download',
-      priority: 'Low',
-      status: 'Resolved',
-      created: '2 hours ago',
+      to: '/crm/me/leave',
+      title: 'Leave Requests',
+      desc: 'Apply for leave and track approval status & balances',
+      icon: Plane,
+      tone: 'bg-amber-50 text-amber-600',
     },
     {
-      id: 'TCK-903',
-      client: 'Siddharth Roy',
-      subject: 'FSSAI renewal queries clarification',
-      priority: 'Medium',
-      status: 'Open',
-      created: '3 hours ago',
+      to: '/crm/me/documents',
+      title: 'Document Wallet',
+      desc: 'Upload and view KYC & HR verification records',
+      icon: FileText,
+      tone: 'bg-emerald-50 text-emerald-600',
     },
     {
-      id: 'TCK-904',
-      client: 'Anand Shinde',
-      subject: 'DSC token USB courier tracking number',
-      priority: 'Medium',
-      status: 'In Progress',
-      created: '4 hours ago',
+      to: '/crm/me/holidays',
+      title: 'Holiday Calendar',
+      desc: 'Upcoming company & regional holidays for this year',
+      icon: CalendarDays,
+      tone: 'bg-violet-50 text-violet-600',
+    },
+    {
+      to: '/crm/chat',
+      title: 'Team Staff Chat',
+      desc: 'Coordinate directly with operations, sales & managers',
+      icon: MessageSquare,
+      tone: 'bg-sky-50 text-sky-600',
+    },
+    {
+      to: '/crm/profile',
+      title: 'My Profile & ID Card',
+      desc: 'View designation, reporting manager, shift & branch info',
+      icon: UserRound,
+      tone: 'bg-slate-100 text-slate-700',
     },
   ];
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto">
+    <div className="space-y-5 max-w-7xl mx-auto">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
-        <div>
-          <div className="flex items-center gap-3">
-            <h1 className="text-2xl font-display font-bold text-brand-navy">
-              Customer Support & Grievance Desk
-            </h1>
-            <span className="badge badge-gold">Client Helpdesk</span>
+      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-xl sm:text-2xl font-extrabold text-[#1B365D] tracking-tight">
+                Staff Workstation — {staffName}
+              </h1>
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-50 text-[#1E3A8A] border border-sky-200">
+                <CheckCircle2 className="w-3 h-3" /> Active Staff
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mt-1">
+              Central workspace for attendance, team communication, HR self-service, and live system
+              alerts.
+            </p>
           </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Resolve client tickets, handle WhatsApp support inquiries, and manage first response
-            time SLA.
-          </p>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={loadData}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+            <Link
+              to="/crm/chat"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#1E3A8A] text-white text-xs font-semibold hover:bg-[#1B365D]"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              Open Staff Chat
+            </Link>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <span className="badge badge-green text-xs py-1.5 px-3">Avg Resolution: 2.4 Hours</span>
-        </div>
+        <EmployeeWorkspaceBar />
       </div>
 
-      {/* KPI Stats */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {[
-          {
-            title: 'Open Tickets',
-            value: '6 Tickets',
-            sub: '2 High priority',
-            icon: LifeBuoy,
-            color: '#003A66',
-            bg: 'rgba(0,58,102,0.08)',
-          },
-          {
-            title: 'Resolved Today',
-            value: '28 Tickets',
-            sub: '98.4% client CSAT',
-            icon: CheckCircle2,
-            color: '#059669',
-            bg: 'rgba(5,150,105,0.08)',
-          },
-          {
-            title: 'First Response Time',
-            value: '18 Mins',
-            sub: 'SLA Target < 30 mins',
-            icon: Clock,
-            color: '#7C3AED',
-            bg: 'rgba(124,58,237,0.08)',
-          },
-          {
-            title: 'SLA Escalations',
-            value: '0 Breaches',
-            sub: '100% on-time resolution',
-            icon: AlertCircle,
-            color: '#D97706',
-            bg: 'rgba(217,119,6,0.08)',
-          },
-        ].map((kpi) => {
-          const Icon = kpi.icon;
+      {/* Quick Tools Grid */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+        {quickTools.map((tool) => {
+          const Icon = tool.icon;
           return (
-            <div
-              key={kpi.title}
-              className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between"
+            <Link
+              key={tool.to}
+              to={tool.to}
+              className="group bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs hover:border-[#1E3A8A]/40 hover:shadow-sm transition-all flex items-start justify-between gap-3"
             >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-500">{kpi.title}</span>
+              <div className="flex items-start gap-3">
                 <div
-                  className="w-9 h-9 rounded-xl flex items-center justify-center"
-                  style={{ background: kpi.bg }}
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${tool.tone}`}
                 >
-                  <Icon className="w-4 h-4" style={{ color: kpi.color }} />
+                  <Icon className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 group-hover:text-[#1E3A8A]">
+                    {tool.title}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">{tool.desc}</p>
                 </div>
               </div>
-              <div className="mt-3">
-                <p className="font-display font-bold text-2xl text-slate-800">{kpi.value}</p>
-                <p className="text-xs text-slate-400 mt-1">{kpi.sub}</p>
-              </div>
-            </div>
+              <ArrowUpRight className="w-4 h-4 text-slate-300 group-hover:text-[#1E3A8A] shrink-0" />
+            </Link>
           );
         })}
       </div>
 
-      {/* Tickets Table */}
-      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <h3 className="font-display font-bold text-base text-slate-800">
-              Support Ticket Inbox & Response Queue
-            </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Assigned client tickets and urgent inquiries
-            </p>
+      {/* Live Notifications Feed */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        <div className="p-4 border-b border-slate-100 bg-slate-50/70 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-[#1E3A8A]" />
+            <h2 className="text-sm font-extrabold text-[#1B365D]">
+              Recent Alerts & Updates ({notifications.length})
+            </h2>
           </div>
-          <span className="badge badge-navy">Inbox</span>
+          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-[#1E3A8A] border border-blue-200">
+            {unreadCount} Unread
+          </span>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="table-crm">
-            <thead>
-              <tr>
-                <th>Ticket ID</th>
-                <th>Client Name</th>
-                <th>Subject / Query</th>
-                <th>Priority</th>
-                <th>Status</th>
-                <th className="text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {tickets.map((t) => (
-                <tr key={t.id}>
-                  <td className="font-mono text-xs font-bold text-brand-navy">{t.id}</td>
-                  <td className="text-xs font-bold text-slate-800">{t.client}</td>
-                  <td className="text-xs text-slate-600 font-medium">{t.subject}</td>
-                  <td>
-                    <span
-                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                        t.priority === 'High'
-                          ? 'bg-red-50 text-red-700'
-                          : t.priority === 'Medium'
-                            ? 'bg-amber-50 text-amber-700'
-                            : 'bg-slate-100 text-slate-600'
-                      }`}
-                    >
-                      {t.priority}
+        <div className="p-4">
+          {loading ? (
+            <div className="text-center py-8 text-xs text-slate-400">
+              <Loader2 className="w-5 h-5 animate-spin mx-auto mb-1 text-[#1E3A8A]" />
+              Loading alerts...
+            </div>
+          ) : notifications.length === 0 ? (
+            <p className="text-center py-8 text-xs text-slate-400">
+              No recent alerts — you are all caught up.
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              {notifications.slice(0, 12).map((n, idx) => (
+                <div
+                  key={n.id || idx}
+                  className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 flex items-start justify-between gap-3 text-xs"
+                >
+                  <div>
+                    <p className="font-bold text-slate-900">
+                      {n.title || n.type || 'Notification'}
+                    </p>
+                    <p className="text-slate-600 mt-0.5">{n.message || n.body || '—'}</p>
+                  </div>
+                  {!n.is_read && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-800 shrink-0">
+                      New
                     </span>
-                  </td>
-                  <td>
-                    <span
-                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                        t.status === 'Resolved'
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : t.status === 'In Progress'
-                            ? 'bg-blue-50 text-blue-700'
-                            : 'bg-amber-50 text-amber-700'
-                      }`}
-                    >
-                      {t.status}
-                    </span>
-                  </td>
-                  <td className="text-right">
-                    <button className="btn btn-primary btn-sm">Open Thread</button>
-                  </td>
-                </tr>
+                  )}
+                </div>
               ))}
-            </tbody>
-          </table>
+            </div>
+          )}
         </div>
       </div>
     </div>

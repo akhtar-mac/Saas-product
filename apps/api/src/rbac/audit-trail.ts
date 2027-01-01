@@ -38,6 +38,7 @@ const MODULES: Array<[RegExp, string]> = [
   [/coupons/, 'Coupons'],
   [/\/franchise/, 'Franchise'],
   [/\/v1\/hr/, 'HR'],
+  [/\/marketing-automation/, 'Marketing Automation'],
   [/\/v1\/marketing/, 'Marketing'],
   [/\/v1\/it/, 'IT'],
   [/\/v1\/disbursements/, 'Finance'],

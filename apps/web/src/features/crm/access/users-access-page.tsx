@@ -27,6 +27,7 @@ import { useAuthStore } from '@/store/auth-store';
 import { hasUserPermission } from '../permissions';
 import {
   api,
+  canSeeLastLoginColumn,
   fmtIST,
   type AccessProfile,
   type AccessUserRow,
@@ -556,8 +557,9 @@ function UserEditor({
 // ─── Page ────────────────────────────────────────────────────────────────────
 export default function UsersAccessPage() {
   const can = useCan();
-  const { staffUser } = useAuthStore();
+  const { staffUser, activeRole } = useAuthStore();
   const meIsSuper = (staffUser?.roleIds || []).includes(1);
+  const showLastLogin = canSeeLastLoginColumn(activeRole);
   const [rows, setRows] = useState<AccessUserRow[]>([]);
   const [roles, setRoles] = useState<CatalogRole[]>([]);
   const [catalog, setCatalog] = useState<CatalogPermission[]>([]);
@@ -753,21 +755,27 @@ export default function UsersAccessPage() {
                 <th className="px-4 py-3">Options</th>
                 <th className="px-4 py-3">Login</th>
                 <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3">Last login</th>
+                {showLastLogin && <th className="px-4 py-3">Last login</th>}
                 <th className="px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
               {loading && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
+                  <td
+                    colSpan={showLastLogin ? 7 : 6}
+                    className="px-4 py-10 text-center text-slate-400"
+                  >
                     Loading…
                   </td>
                 </tr>
               )}
               {!loading && shown.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
+                  <td
+                    colSpan={showLastLogin ? 7 : 6}
+                    className="px-4 py-10 text-center text-slate-400"
+                  >
                     No users match.
                   </td>
                 </tr>
@@ -824,9 +832,11 @@ export default function UsersAccessPage() {
                           {r.active ? 'Active' : 'Inactive'}
                         </span>
                       </td>
-                      <td className="px-4 py-3 text-[11px] text-slate-500 whitespace-nowrap">
-                        {fmtIST(r.last_login_at)}
-                      </td>
+                      {showLastLogin && (
+                        <td className="px-4 py-3 text-[11px] text-slate-500 whitespace-nowrap">
+                          {fmtIST(r.last_login_at)}
+                        </td>
+                      )}
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         {can('users:edit') && (
                           <button

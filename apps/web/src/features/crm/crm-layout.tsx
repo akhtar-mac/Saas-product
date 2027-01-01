@@ -37,8 +37,17 @@ import {
   Plane,
   CalendarDays,
   Contact,
+  Clock3,
+  FileBadge,
+  Sparkles,
+  Megaphone,
+  Fingerprint,
+  FileText,
+  UserCog,
+  Wallet,
 } from 'lucide-react';
 import { useAuthStore } from '@/store/auth-store';
+import { API_BASE_URL } from '@/lib/api-base';
 import { RoleType } from '@etaxwala/types';
 import CommandPalette from './components/command-palette';
 import NotificationCenter, { NotificationBadge } from './components/notification-center';
@@ -46,9 +55,13 @@ import { hasUserPermission, isServerAccessList } from './permissions';
 import { useAccessSync } from './access/use-access-sync';
 import { ChatNotificationProvider, useChatNotification } from './context/chat-notification-context';
 import { SignOutConfirmModal } from '@/components/ui/sign-out-modal';
+import { BrandMark, useBrand } from '@/lib/branding';
 
 function CrmLayoutContent() {
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const brand = useBrand();
+  const [sidebarOpen, setSidebarOpen] = useState(
+    () => typeof window === 'undefined' || window.innerWidth >= 768
+  );
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     extraAccess: true,
     sales: true,
@@ -62,6 +75,8 @@ function CrmLayoutContent() {
     tasksSub: false,
     opsEmployee: true,
     franchise: true,
+    marketing: true,
+    marketingEmployee: true,
   });
   const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -71,8 +86,9 @@ function CrmLayoutContent() {
   const [sidebarEditMode, setSidebarEditMode] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
-  const { staffUser, activeRole, setStaffRole, logoutStaff } = useAuthStore();
+  const { staffUser, activeRole, setStaffRole, logoutStaff, staffToken } = useAuthStore();
   const { unreadChatCount } = useChatNotification();
+  const [accountsOfficerId, setAccountsOfficerId] = useState<number | null>(null);
   const UNREAD_COUNT = 4;
   // Options added/removed on the Users & Access page reach the menu within a minute.
   useAccessSync();
@@ -217,6 +233,27 @@ function CrmLayoutContent() {
 
     return () => cleanups.forEach((fn) => fn());
   }, [sidebarEditMode, sidebarOrderVersion, location.pathname, openSections]);
+
+  useEffect(() => {
+    if (
+      location.pathname.startsWith('/crm/me') &&
+      window.matchMedia('(max-width: 767px)').matches
+    ) {
+      setSidebarOpen(false);
+    }
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!staffToken) return;
+    fetch(`${API_BASE_URL}/v1/disbursements/officer`, {
+      headers: { Authorization: `Bearer ${staffToken}` },
+    })
+      .then((res) => res.json())
+      .then((data) => {
+        if (data?.success && data?.data?.id) setAccountsOfficerId(Number(data.data.id));
+      })
+      .catch(() => {});
+  }, [staffToken]);
 
   // Global Cmd+K / Ctrl+K shortcut
   useEffect(() => {
@@ -479,6 +516,25 @@ function CrmLayoutContent() {
       (staffUser?.roles || []).includes(RoleType.FRANCHISE_EMPLOYEE) ||
       ((staffUser?.roleIds || []).includes(8) && !isActiveRole(RoleType.OPERATIONS_EMPLOYEE)));
 
+  const isMarketingManager =
+    isSuperAdmin ||
+    isActiveRole(RoleType.MARKETING_MANAGER) ||
+    (!isSuperAdmin && (staffUser?.roles || []).includes(RoleType.MARKETING_MANAGER)) ||
+    (!isSuperAdmin && (staffUser?.roleIds || []).includes(5));
+
+  const isMarketingEmployee =
+    isActiveRole(RoleType.MARKETING_EMPLOYEE) ||
+    (!isSuperAdmin && (staffUser?.roles || []).includes(RoleType.MARKETING_EMPLOYEE)) ||
+    (!isSuperAdmin && (staffUser?.roleIds || []).includes(9));
+
+  const showMarketingManagerSection =
+    !isFranchiseEmployee &&
+    (isSuperAdmin || isMarketingManager) &&
+    (can('marketing:view') || can('blogs:manage') || can('ads:manage') || isMarketingManager);
+
+  const showMarketingEmployeeSection =
+    !isFranchiseManager && !isFranchiseEmployee && !isMarketingManager && isMarketingEmployee;
+
   // Section visibility: Super Admin sees all main manager sections directly in sidebar
   const showOpsSection =
     (isSuperAdmin || isOpsManager) &&
@@ -640,9 +696,9 @@ function CrmLayoutContent() {
   return (
     <div className="crm-shell h-screen bg-[#FAF9F5] text-slate-800 flex flex-col md:flex-row font-sans overflow-hidden">
       {/* Mobile Top Bar */}
-      <div className="md:hidden flex items-center justify-between p-4 bg-[#FFFDF9] border-b border-[#EAE6DD] sticky top-0 z-30 shadow-xs">
+      <div className="no-print md:hidden flex items-center justify-between p-4 bg-[#FFFDF9] border-b border-[#EAE6DD] sticky top-0 z-30 shadow-xs">
         <Link to="/crm" className="flex items-center gap-2">
-          <img src="/logo_black.png" alt="ETaxwala" className="h-7 w-auto" />
+          <BrandMark className="h-7" />
           <span className="badge badge-gold text-[10px]">{activeRole}</span>
         </Link>
 
@@ -657,7 +713,7 @@ function CrmLayoutContent() {
       {/* Mobile Drawer Backdrop */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 z-30 bg-slate-900/50 backdrop-blur-xs md:hidden"
+          className="no-print fixed inset-0 z-30 bg-slate-900/50 backdrop-blur-xs md:hidden"
           onClick={() => setSidebarOpen(false)}
           aria-hidden="true"
         />
@@ -665,7 +721,7 @@ function CrmLayoutContent() {
 
       {/* Sidebar Navigation matching the exact hierarchy from staff screenshots */}
       <aside
-        className={`fixed md:sticky inset-y-0 left-0 z-40 bg-[#FFFDF9] border-r border-[#EAE6DD] flex flex-col justify-between transition-[transform,opacity] duration-200 ease-out shadow-xs h-screen shrink-0 ${
+        className={`no-print fixed md:sticky inset-y-0 left-0 z-40 bg-[#FFFDF9] border-r border-[#EAE6DD] flex flex-col justify-between transition-[transform,opacity] duration-200 ease-out shadow-xs h-screen shrink-0 ${
           sidebarOpen
             ? 'w-64 translate-x-0 opacity-100'
             : '-translate-x-full md:translate-x-0 md:w-0 md:opacity-0 overflow-hidden border-none'
@@ -674,8 +730,8 @@ function CrmLayoutContent() {
         <div className="flex flex-col h-full overflow-hidden">
           {/* Header & Logo */}
           <div className="p-4 border-b border-[#EAE6DD] flex items-center justify-between">
-            <Link to="/" className="flex items-center gap-2.5">
-              <img src="/logo_black.png" alt="ETaxwala" className="h-8 w-auto" />
+            <Link to="/crm" className="flex items-center gap-2.5">
+              <BrandMark className="h-8" />
             </Link>
             <button
               type="button"
@@ -756,6 +812,20 @@ function CrmLayoutContent() {
                 <span>Dashboard</span>
               </Link>
             )}
+            {(can('marketing:view') || can('admin:view')) && (
+              <Link
+                to="/crm/marketing-automation"
+                onClick={handleNavClick}
+                className={`flex items-center gap-3 px-3 py-2 rounded-xl font-bold transition-all ${
+                  location.pathname.startsWith('/crm/marketing-automation')
+                    ? 'bg-[#1E3A8A] text-white shadow-sm'
+                    : 'text-slate-800 hover:bg-slate-100 hover:text-[#1E3A8A]'
+                }`}
+              >
+                <Target className="w-4 h-4 shrink-0" />
+                <span>Marketing automation</span>
+              </Link>
+            )}
 
             {/* Staff Internal Chat */}
             {can('chat:view') && (
@@ -783,6 +853,25 @@ function CrmLayoutContent() {
               </Link>
             )}
 
+            {(isAdmin ||
+              (accountsOfficerId !== null &&
+                Number(accountsOfficerId) === Number(staffUser?.id))) && (
+              <Link
+                to="/crm/disbursements"
+                onClick={handleNavClick}
+                className={`flex items-center gap-3 px-3 py-2 rounded-xl font-bold transition-all ${
+                  location.pathname === '/crm/disbursements'
+                    ? 'bg-[#1B365D] text-white shadow-sm'
+                    : 'text-slate-800 hover:bg-slate-100 hover:text-[#1B365D]'
+                }`}
+              >
+                <Wallet
+                  className={`w-4 h-4 shrink-0 ${location.pathname === '/crm/disbursements' ? 'text-white' : 'text-emerald-600'}`}
+                />
+                <span>Disbursements</span>
+              </Link>
+            )}
+
             {/* My Profile — every staff member */}
             <Link
               to="/crm/profile"
@@ -797,6 +886,39 @@ function CrmLayoutContent() {
                 className={`w-4 h-4 shrink-0 ${location.pathname === '/crm/profile' ? 'text-white' : 'text-[#1B365D]'}`}
               />
               <span>My Profile</span>
+            </Link>
+            <Link
+              to="/crm/me"
+              onClick={handleNavClick}
+              className={`flex items-center gap-3 px-3 py-2 rounded-xl font-bold transition-all ${
+                location.pathname.startsWith('/crm/me')
+                  ? 'bg-[#1E3A8A] text-white shadow-sm'
+                  : 'text-slate-800 hover:bg-slate-100 hover:text-[#1E3A8A]'
+              }`}
+            >
+              <Fingerprint
+                className={`w-4 h-4 shrink-0 ${location.pathname.startsWith('/crm/me') ? 'text-white' : 'text-[#1E3A8A]'}`}
+              />
+              <span>My Workspace</span>
+            </Link>
+
+            <Link
+              to="/crm/me"
+              onClick={handleNavClick}
+              className={`flex items-center gap-3 px-3 py-2 rounded-xl font-bold transition-all ${
+                location.pathname === '/crm/me' || location.pathname.startsWith('/crm/me/')
+                  ? 'bg-[#1B365D] text-white shadow-sm'
+                  : 'text-slate-800 hover:bg-slate-100 hover:text-[#1B365D]'
+              }`}
+            >
+              <Clock3
+                className={`w-4 h-4 shrink-0 ${
+                  location.pathname === '/crm/me' || location.pathname.startsWith('/crm/me/')
+                    ? 'text-white'
+                    : 'text-[#0F766E]'
+                }`}
+              />
+              <span>My HR</span>
             </Link>
 
             {/* HR Management — shown to anyone holding an HR option */}
@@ -817,6 +939,18 @@ function CrmLayoutContent() {
                     show: can('hr:attendance_view') || can('hr:attendance_manage'),
                   },
                   {
+                    to: '/crm/hr/live',
+                    label: "Today's board",
+                    icon: Fingerprint,
+                    show: can('hr:attendance_view') || can('hr:attendance_manage'),
+                  },
+                  {
+                    to: '/crm/hr/documents',
+                    label: 'Documents',
+                    icon: FileText,
+                    show: can('hr:employees_manage'),
+                  },
+                  {
                     to: '/crm/hr/leaves',
                     label: 'Leave Approvals',
                     icon: Plane,
@@ -832,6 +966,12 @@ function CrmLayoutContent() {
                     to: '/crm/hr/employees',
                     label: 'Employees',
                     icon: Contact,
+                    show: can('hr:employees_manage'),
+                  },
+                  {
+                    to: '/crm/hr/shifts',
+                    label: 'Shifts & branches',
+                    icon: Clock3,
                     show: can('hr:employees_manage'),
                   },
                 ]
@@ -1238,6 +1378,26 @@ function CrmLayoutContent() {
                       </div>
                     </Link>
 
+                    {/* Manage Employee (Franchise Partners) */}
+                    {can('franchise:partners') && (
+                      <Link
+                        to="/crm/franchise-manage-employee"
+                        onClick={handleNavClick}
+                        className={`flex items-center justify-between px-3 py-2 rounded-xl font-bold transition-all ${
+                          location.pathname === '/crm/franchise-manage-employee'
+                            ? 'bg-[#1B365D] text-white shadow-sm'
+                            : 'text-slate-800 hover:bg-slate-100 hover:text-[#1B365D]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3">
+                          <UserCog
+                            className={`w-4 h-4 shrink-0 ${location.pathname === '/crm/franchise-manage-employee' ? 'text-white' : 'text-[#00A896]'}`}
+                          />
+                          <span>Manage Employee</span>
+                        </div>
+                      </Link>
+                    )}
+
                     {/* Manage Partners Orders */}
                     {can('franchise:partners') && (
                       <Link
@@ -1301,7 +1461,7 @@ function CrmLayoutContent() {
                     {/* Training Videos */}
                     {can('franchise:training') && (
                       <Link
-                        to="/portal/videos"
+                        to="/crm/franchise-training-videos"
                         onClick={handleNavClick}
                         className="flex items-center justify-between px-3 py-2 rounded-xl font-bold text-slate-800 hover:bg-slate-100 hover:text-[#1B365D] transition-all"
                       >
@@ -1315,7 +1475,7 @@ function CrmLayoutContent() {
                     {/* Service Documents */}
                     {can('franchise:training') && (
                       <Link
-                        to="/portal/documents"
+                        to="/crm/franchise-service-documents"
                         onClick={handleNavClick}
                         className="flex items-center justify-between px-3 py-2 rounded-xl font-bold text-slate-800 hover:bg-slate-100 hover:text-[#1B365D] transition-all"
                       >
@@ -1442,7 +1602,7 @@ function CrmLayoutContent() {
                 {/* Training Videos */}
                 {can('franchise:training') && (
                   <Link
-                    to="/portal/videos"
+                    to="/crm/franchise-training-videos"
                     onClick={handleNavClick}
                     className="flex items-center justify-between px-3 py-2 rounded-xl font-bold text-slate-800 hover:bg-slate-100 hover:text-[#1B365D] transition-all"
                   >
@@ -1579,7 +1739,7 @@ function CrmLayoutContent() {
                                   : 'text-slate-600 hover:text-[#1B365D]'
                               }`}
                             >
-                              ETaxwala Leads List
+                              Leads list
                             </Link>
                             <Link
                               to="/crm/leads?source=udyamikisan"
@@ -1907,6 +2067,204 @@ function CrmLayoutContent() {
               </>
             )}
 
+            {/* 6.5 MARKETING MANAGER ACCORDION */}
+            {showMarketingManagerSection && (
+              <div className="space-y-0.5">
+                <button
+                  onClick={() => toggleSection('marketing')}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl font-bold text-slate-700 hover:bg-slate-100 transition-colors"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Megaphone className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <span>Marketing Manager</span>
+                  </div>
+                  {openSections.marketing ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                </button>
+
+                {openSections.marketing && (
+                  <div className="pl-4 pr-1 py-1 space-y-0.5 border-l-2 border-slate-100 ml-4">
+                    <Link
+                      to="/crm/marketing"
+                      onClick={handleNavClick}
+                      className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                        location.pathname === '/crm/marketing' && !location.search
+                          ? 'bg-blue-50 text-[#1B365D] font-bold'
+                          : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>Marketing Desk</span>
+                      </div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800">
+                        Cockpit
+                      </span>
+                    </Link>
+
+                    <Link
+                      to="/crm/marketing?tab=generator"
+                      onClick={handleNavClick}
+                      className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                        location.search.includes('generator')
+                          ? 'bg-blue-50 text-[#1B365D] font-bold'
+                          : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>AI Studio (Generator)</span>
+                    </Link>
+
+                    <Link
+                      to="/crm/marketing?tab=inbox"
+                      onClick={handleNavClick}
+                      className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                        location.search.includes('inbox')
+                          ? 'bg-blue-50 text-[#1B365D] font-bold'
+                          : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>Final Approval Queue</span>
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                        Approvals
+                      </span>
+                    </Link>
+
+                    <Link
+                      to="/crm/marketing?tab=accounts"
+                      onClick={handleNavClick}
+                      className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                        location.search.includes('accounts')
+                          ? 'bg-blue-50 text-[#1B365D] font-bold'
+                          : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>Connected Accounts</span>
+                    </Link>
+
+                    <Link
+                      to="/crm/marketing?tab=settings"
+                      onClick={handleNavClick}
+                      className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                        location.search.includes('settings')
+                          ? 'bg-blue-50 text-[#1B365D] font-bold'
+                          : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>AI &amp; API Keys Vault</span>
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-purple-100 text-purple-800">
+                        Admin
+                      </span>
+                    </Link>
+
+                    <Link
+                      to="/crm/manage-blogs"
+                      onClick={handleNavClick}
+                      className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                        location.pathname === '/crm/manage-blogs'
+                          ? 'bg-blue-50 text-[#1B365D] font-bold'
+                          : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>Manage Blogs</span>
+                    </Link>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 6.6 MARKETING EMPLOYEE ACCORDION */}
+            {showMarketingEmployeeSection && (
+              <div className="space-y-0.5">
+                <button
+                  onClick={() => toggleSection('marketingEmployee')}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl font-bold text-slate-700 hover:bg-slate-100 transition-colors"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Sparkles className="w-4 h-4 text-amber-500 shrink-0" />
+                    <span>Marketing Employee</span>
+                  </div>
+                  {openSections.marketingEmployee ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                </button>
+
+                {openSections.marketingEmployee && (
+                  <div className="pl-4 pr-1 py-1 space-y-0.5 border-l-2 border-slate-100 ml-4">
+                    <Link
+                      to="/crm/marketing"
+                      onClick={handleNavClick}
+                      className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                        location.pathname === '/crm/marketing' && !location.search
+                          ? 'bg-blue-50 text-[#1B365D] font-bold'
+                          : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>Marketing Desk</span>
+                    </Link>
+
+                    <Link
+                      to="/crm/marketing?tab=generator"
+                      onClick={handleNavClick}
+                      className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                        location.search.includes('generator')
+                          ? 'bg-blue-50 text-[#1B365D] font-bold'
+                          : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                        <span>AI Post Studio</span>
+                      </div>
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-blue-100 text-[#1B365D]">
+                        Draft
+                      </span>
+                    </Link>
+
+                    <Link
+                      to="/crm/marketing?tab=inbox"
+                      onClick={handleNavClick}
+                      className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                        location.search.includes('inbox')
+                          ? 'bg-blue-50 text-[#1B365D] font-bold'
+                          : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>My Drafts &amp; Queue</span>
+                    </Link>
+
+                    <Link
+                      to="/crm/marketing?tab=channels"
+                      onClick={handleNavClick}
+                      className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                        location.search.includes('channels')
+                          ? 'bg-blue-50 text-[#1B365D] font-bold'
+                          : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>Channel Hub</span>
+                    </Link>
+
+                    <Link
+                      to="/crm/manage-blogs"
+                      onClick={handleNavClick}
+                      className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                        location.pathname === '/crm/manage-blogs'
+                          ? 'bg-blue-50 text-[#1B365D] font-bold'
+                          : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>Manage Blogs</span>
+                    </Link>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* 7. ADMIN / SUPPORT ACCORDION */}
             {showAdminSection && (
               <div className="space-y-0.5">
@@ -1927,6 +2285,39 @@ function CrmLayoutContent() {
 
                 {openSections.admin && (
                   <div className="pl-4 pr-1 py-1 space-y-0.5 border-l-2 border-slate-100 ml-4">
+                    {can('admin:view') && (
+                      <Link
+                        to="/crm/settings"
+                        onClick={handleNavClick}
+                        className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium ${
+                          location.pathname === '/crm/settings'
+                            ? 'bg-blue-50 text-[#1E3A8A] font-bold'
+                            : 'text-slate-600 hover:text-[#1E3A8A] hover:bg-slate-50'
+                        }`}
+                      >
+                        <span>Workspace settings</span>
+                      </Link>
+                    )}
+                    {(isSuperAdmin || isAdmin || can('marketing:view') || can('ads:manage')) && (
+                      <Link
+                        to="/crm/marketing-automation"
+                        onClick={handleNavClick}
+                        className={`flex items-center justify-between py-1.5 px-2 rounded-lg font-medium transition-colors ${
+                          location.pathname.startsWith('/crm/marketing-automation')
+                            ? 'bg-blue-50 text-[#1B365D] font-bold'
+                            : 'text-slate-600 hover:text-[#1B365D] hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <Sparkles className="w-4 h-4 text-amber-500" />
+                          <span>Marketing Automation</span>
+                        </div>
+                        <span className="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded bg-blue-100 text-[#1B365D]">
+                          AI
+                        </span>
+                      </Link>
+                    )}
+
                     {(isSuperAdmin || can('users:manage')) && (
                       <Link
                         to="/crm/users"
@@ -2126,7 +2517,7 @@ function CrmLayoutContent() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden bg-[#FAF9F5]">
         {/* Top Header strictly single line banner */}
-        <header className="hidden md:flex items-center justify-between px-4 h-14 min-h-[56px] max-h-[56px] bg-[#FFFDF9] border-b border-[#EAE6DD] sticky top-0 z-20 shadow-xs whitespace-nowrap gap-3">
+        <header className="no-print hidden md:flex items-center justify-between px-4 h-14 min-h-[56px] max-h-[56px] bg-[#FFFDF9] border-b border-[#EAE6DD] sticky top-0 z-20 shadow-xs whitespace-nowrap gap-3">
           {/* Left: Sidebar toggle + Company / Brand Banner */}
           <div className="flex items-center gap-2.5 shrink-0 whitespace-nowrap min-w-0">
             <button
@@ -2139,7 +2530,7 @@ function CrmLayoutContent() {
             </button>
             <div className="flex items-center gap-2 whitespace-nowrap">
               <span className="font-bold text-sm text-[#1B365D] whitespace-nowrap tracking-tight">
-                ETaxwala Business Solution Pvt Ltd
+                {brand.legalName}
               </span>
               <span className="text-slate-300 hidden lg:inline">|</span>
               <span className="text-xs font-semibold text-slate-500 whitespace-nowrap hidden lg:inline max-w-[220px] truncate">

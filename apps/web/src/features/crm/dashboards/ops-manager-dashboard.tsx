@@ -50,6 +50,7 @@ export default function OpsManagerDashboard() {
   const [searchCoupon, setSearchCoupon] = useState('');
   const [dashboardStats, setDashboardStats] = useState<DashboardStats | null>(null);
   const [loadingStats, setLoadingStats] = useState(false);
+  const [opsTeam, setOpsTeam] = useState<any[]>([]);
 
   // Coupon modal state
   const [isCouponModalOpen, setIsCouponModalOpen] = useState(false);
@@ -98,9 +99,29 @@ export default function OpsManagerDashboard() {
     }
   };
 
+  const fetchOpsTeam = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/v1/crm/hrms/employees`, { headers: authHeaders });
+      const data = await res.json();
+      if (data.success && Array.isArray(data.data)) {
+        setOpsTeam(
+          data.data.filter(
+            (s: any) =>
+              /ops/i.test(s.role_category || '') ||
+              /ops/i.test(s.department || '') ||
+              /operations/i.test(s.role_name || '')
+          )
+        );
+      }
+    } catch (e) {
+      console.error('Error fetching ops team:', e);
+    }
+  };
+
   useEffect(() => {
     fetchDashboardStats();
     fetchCoupons();
+    fetchOpsTeam();
   }, []);
 
   const handleCopyCouponCode = (code: string, id: number) => {
@@ -223,45 +244,7 @@ export default function OpsManagerDashboard() {
           badge: 'bg-orange-50 text-orange-700',
         },
       ]
-    : [
-        { stage: 'Documents Pending', count: 24, badge: 'bg-amber-50 text-amber-700' },
-        { stage: 'Documents Collected', count: 18, badge: 'bg-blue-50 text-blue-700' },
-        { stage: 'Verification In Progress', count: 32, badge: 'bg-indigo-50 text-indigo-700' },
-        { stage: 'Govt Filing In Progress', count: 46, badge: 'bg-purple-50 text-purple-700' },
-        { stage: 'QC Review Desk', count: 14, badge: 'bg-cyan-50 text-cyan-700' },
-        { stage: 'Govt Approved / Done', count: 50, badge: 'bg-emerald-50 text-emerald-700' },
-      ];
-
-  const opsTeam = [
-    {
-      name: 'CA Pooja Kulkarni',
-      role: 'Senior CA Specialist',
-      activeCases: 26,
-      slaScore: '98%',
-      pendingAction: 2,
-    },
-    {
-      name: 'Vikas Shinde',
-      role: 'Operations Executive',
-      activeCases: 34,
-      slaScore: '94%',
-      pendingAction: 5,
-    },
-    {
-      name: 'Megha More',
-      role: 'Verification Executive',
-      activeCases: 28,
-      slaScore: '96%',
-      pendingAction: 1,
-    },
-    {
-      name: 'Rohit Joshi',
-      role: 'Operations Assistant',
-      activeCases: 22,
-      slaScore: '91%',
-      pendingAction: 4,
-    },
-  ];
+    : [];
 
   const filteredCoupons = coupons.filter(
     (c) =>
@@ -281,8 +264,8 @@ export default function OpsManagerDashboard() {
             <span className="badge badge-gold">Operations Manager</span>
           </div>
           <p className="text-xs text-slate-500 mt-1">
-            4,911 operations tasks, 10-stage lifecycle tracking, SLA compliance, bottleneck
-            detection & promotional coupon management.
+            10-stage lifecycle tracking, SLA compliance, and coupon management. Counts come from the
+            live queue.
           </p>
         </div>
 
@@ -426,50 +409,61 @@ export default function OpsManagerDashboard() {
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="font-display font-bold text-base text-slate-800">
-                  Operations Team Workload & SLA Matrix
+                  Operations Team Directory
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Team workload balance, filing specializations, and urgent actions
+                  Live operations staff — roles, departments & online status
                 </p>
               </div>
-              <span className="badge badge-navy">Operations Specialists</span>
+              <span className="badge badge-navy">{opsTeam.length} Specialists</span>
             </div>
 
             <div className="overflow-x-auto">
               <table className="table-crm">
                 <thead>
                   <tr>
-                    <th>Operations Specialist</th>
-                    <th>Specialization</th>
-                    <th>Active Cases</th>
-                    <th>Pending Actions</th>
-                    <th className="text-right">SLA Score</th>
+                    <th>Specialist</th>
+                    <th>Role</th>
+                    <th>Department</th>
+                    <th>Designation</th>
+                    <th className="text-right">Status</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {opsTeam.map((member, idx) => (
-                    <tr key={idx}>
-                      <td className="font-bold text-slate-800 text-xs">{member.name}</td>
-                      <td className="text-xs text-brand-navy font-semibold">{member.role}</td>
-                      <td className="text-xs text-slate-700 font-bold">
-                        {member.activeCases} Cases
-                      </td>
-                      <td className="text-xs">
-                        {member.pendingAction > 0 ? (
-                          <span className="inline-flex items-center gap-1 font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full">
-                            <AlertTriangle className="w-3 h-3" /> {member.pendingAction} urgent
-                          </span>
-                        ) : (
-                          <span className="text-emerald-700 font-semibold bg-emerald-50 px-2 py-0.5 rounded-full">
-                            All clear
-                          </span>
-                        )}
-                      </td>
-                      <td className="text-right">
-                        <span className="badge badge-green font-bold">{member.slaScore}</span>
+                  {opsTeam.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="text-center text-xs text-slate-400 py-8">
+                        No operations staff found.
                       </td>
                     </tr>
-                  ))}
+                  )}
+                  {opsTeam.slice(0, 50).map((member: any, idx: number) => {
+                    const online = Boolean(member.is_online) && member.active !== false;
+                    return (
+                      <tr key={`${member.source}:${member.id}`}>
+                        <td className="font-bold text-slate-800 text-xs">{member.name}</td>
+                        <td className="text-xs text-brand-navy font-semibold">
+                          {member.role_name || '—'}
+                        </td>
+                        <td className="text-xs text-slate-600">{member.department || '—'}</td>
+                        <td className="text-xs text-slate-500">{member.designation || '—'}</td>
+                        <td className="text-right">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                              online
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : 'bg-slate-100 text-slate-500'
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${online ? 'bg-emerald-500' : 'bg-slate-400'}`}
+                            />
+                            {online ? 'Online' : 'Offline'}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

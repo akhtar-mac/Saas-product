@@ -94,6 +94,22 @@ export function fmtIST(v: string | null | undefined): string {
   return IST_FMT.format(d).replace(/\//g, '-').replace(',', '') + ' IST';
 }
 
+const LAST_LOGIN_VIEWER_ROLES = new Set([
+  'SUPER_ADMIN',
+  'ADMIN',
+  'HR',
+  'OPERATIONS_MANAGER',
+  'SALES_MANAGER',
+  'MARKETING_MANAGER',
+  'FRANCHISE_MANAGER',
+]);
+
+/** Only Admin, Super Admin, HR, and Managers may see the Last Login column. */
+export function canSeeLastLoginColumn(activeRole: string | null | undefined): boolean {
+  if (!activeRole) return false;
+  return LAST_LOGIN_VIEWER_ROLES.has(String(activeRole).toUpperCase().trim());
+}
+
 export function todayIST(offsetDays = 0): string {
   const d = new Date(Date.now() + 330 * 60000 + offsetDays * 86400000);
   return d.toISOString().slice(0, 10);
