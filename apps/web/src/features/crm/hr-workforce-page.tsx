@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Users,
   Search,
@@ -6,7 +7,6 @@ import {
   PhoneCall,
   Shield,
   Building,
-  Headphones,
   CheckCircle2,
   Briefcase,
   UserPlus,
@@ -21,8 +21,16 @@ import {
 } from 'lucide-react';
 import { useAuthStore } from '@/store/auth-store';
 import { RoleType } from '@etaxwala/types';
-import { PERMISSIONS_CATALOG, ROLE_DEFAULT_PERMISSIONS, ALL_PERMISSIONS } from './permissions';
+import {
+  PERMISSIONS_CATALOG,
+  ROLE_DEFAULT_PERMISSIONS,
+  ROLE_NAME_DEFAULT_PERMISSIONS,
+  ALL_PERMISSIONS,
+} from './permissions';
 import { API_BASE_URL } from '@/lib/api-base';
+import { canSeeLastLoginColumn, fmtIST } from './access/access-api';
+import { ListExportToolbar } from './export/list-export-toolbar';
+import type { ExportColumn } from './export/list-export';
 
 const API_BASE = API_BASE_URL;
 
@@ -88,7 +96,7 @@ const ROLE_VISIBILITY: Partial<Record<RoleType, string[]>> = {
   [RoleType.MARKETING_MANAGER]: ['hr'],
   [RoleType.MARKETING_EMPLOYEE]: ['hr'],
   [RoleType.CONSULTATION]: ['ca'],
-  [RoleType.HR]: ['hr'],
+  [RoleType.HR]: null as any,
   [RoleType.WEBSITE_MANAGER]: ['hr'],
   [RoleType.STAFF]: ['support', 'sales', 'operations'],
 };
@@ -142,7 +150,16 @@ const getDeptKey = (u: any, roleObj: any): string => {
   return roleObj?.deptKey || 'sales';
 };
 
-type StaffStatus = 'Online' | 'On Call' | 'In Review' | 'Offline';
+
+// Workforce role ids follow the RBAC catalogue (14 = HR, 15 = Website Manager).
+// The shared numeric permission map stores Website Manager defaults under 16.
+// Saved custom permissions are still kept when the edit form opens.
+const workforceRoleDefaults = (roleId: number): string[] => {
+  if (roleId === 15) return ROLE_NAME_DEFAULT_PERMISSIONS.WEBSITE_MANAGER || [];
+  return ROLE_DEFAULT_PERMISSIONS[roleId] || [];
+};
+
+type StaffStatus = 'Online' | 'On Call' | 'In Review' | 'Offline' | 'Inactive';
 
 interface StaffMember {
   id: number;
@@ -156,41 +173,158 @@ interface StaffMember {
   password?: string;
   status: StaffStatus;
   joiningDate: string;
+  lastLoginAt?: string | null;
   permissions?: string[];
+  isPartner?: boolean;
+  partnerId?: number;
+  userType?: number | null;
+  source?: 'users' | 'staff_users';
+  staffUserId?: number | null;
 }
 
-const DEPARTMENTS = [
-  { key: 'all', label: 'All Departments', icon: Users, color: '#003A66', bg: 'bg-blue-50' },
+const baseEmployeeExportColumns: ExportColumn<StaffMember>[] = [
+  { header: 'Name', value: (row) => row.name },
+  { header: 'Role', value: (row) => row.role },
+  { header: 'Email', value: (row) => row.email },
+  { header: 'Mobile', value: (row) => row.contact, text: true },
+  { header: 'Department', value: (row) => row.dept },
+  { header: 'Status', value: (row) => row.status },
+  { header: 'Joined', value: (row) => row.joiningDate },
+];
+
+// users.user_type -> rbac role id (for edit form role select)
+const USER_TYPE_TO_RBAC: Record<number, number> = {
+  1: 1,
+  2: 2,
+  3: 4,
+  4: 3,
+  5: 6,
+  6: 7,
+  7: 8,
+  8: 10,
+  9: 12,
+  10: 11,
+  11: 5,
+  12: 14,
+};
+
+// users.user_type -> department bucket (matches ROLE_VISIBILITY dept keys)
+const USER_TYPE_TO_DEPT: Record<number, string> = {
+  1: 'hr',
+  2: 'hr',
+  3: 'sales',
+  4: 'operations',
+  5: 'franchise',
+  6: 'sales',
+  7: 'operations',
+  8: 'franchise',
+  9: 'operations',
+  10: 'ca',
+  11: 'hr',
+  12: 'hr',
+};
+
+const DEPT_LABELS: Record<string, string> = {
+  sales: 'Sales',
+  operations: 'Operations',
+  franchise: 'Partners',
+  ca: 'CA / Legal',
+  hr: 'HR & Admin',
+  support: 'Support',
+  finance: 'Finance',
+};
+
+// Role filters — keyed by users.user_type (sa/a/sm/om/fm/se/oe/fe/oa/consultation/mm)
+const USER_TYPE_FILTERS = [
+  { key: 'all', label: 'All Roles', icon: Users, color: '#003A66', bg: 'bg-blue-50' },
   {
-    key: 'sales',
-    label: 'Sales & Telecalling',
+    key: '1',
+    label: 'Super Admin',
+    short: 'SA',
+    icon: UserCheck,
+    color: '#003A66',
+    bg: 'bg-blue-50',
+  },
+  { key: '2', label: 'Admin', short: 'A', icon: Users, color: '#004d87', bg: 'bg-sky-50' },
+  {
+    key: '3',
+    label: 'Sales Manager',
+    short: 'SM',
     icon: PhoneCall,
     color: '#059669',
     bg: 'bg-emerald-50',
   },
   {
-    key: 'operations',
-    label: 'Operations',
+    key: '4',
+    label: 'Ops Manager',
+    short: 'OM',
     icon: CheckCircle2,
     color: '#7C3AED',
     bg: 'bg-purple-50',
   },
   {
-    key: 'finance',
-    label: 'Finance & Accounts',
-    icon: Building,
+    key: '5',
+    label: 'Franchise Mgr',
+    short: 'FM',
+    icon: Briefcase,
+    color: '#0891B2',
+    bg: 'bg-cyan-50',
+  },
+  {
+    key: '6',
+    label: 'Sales Employee',
+    short: 'SE',
+    icon: PhoneCall,
+    color: '#10B981',
+    bg: 'bg-emerald-50',
+  },
+  {
+    key: '7',
+    label: 'Ops Employee',
+    short: 'OE',
+    icon: CheckCircle2,
+    color: '#8B5CF6',
+    bg: 'bg-purple-50',
+  },
+  {
+    key: '8',
+    label: 'Franchise Partner',
+    short: 'FE',
+    icon: Briefcase,
+    color: '#0E7490',
+    bg: 'bg-cyan-50',
+  },
+  {
+    key: '9',
+    label: 'Ops Assistant',
+    short: 'OA',
+    icon: CheckCircle2,
+    color: '#DC2626',
+    bg: 'bg-red-50',
+  },
+  {
+    key: '10',
+    label: 'Consultation',
+    short: 'CA',
+    icon: Shield,
     color: '#D97706',
     bg: 'bg-amber-50',
   },
-  { key: 'franchise', label: 'Franchise', icon: Briefcase, color: '#0891B2', bg: 'bg-cyan-50' },
-  { key: 'ca', label: 'CA / Legal', icon: Shield, color: '#003A66', bg: 'bg-blue-50' },
-  { key: 'hr', label: 'HR & Admin', icon: UserCheck, color: '#4F46E5', bg: 'bg-indigo-50' },
   {
-    key: 'support',
-    label: 'Support & Help',
-    icon: Headphones,
-    color: '#64748b',
-    bg: 'bg-slate-50',
+    key: '11',
+    label: 'Marketing Mgr',
+    short: 'MM',
+    icon: Building,
+    color: '#DB2777',
+    bg: 'bg-pink-50',
+  },
+  {
+    key: '12',
+    label: 'HR Manager',
+    short: 'HR',
+    icon: UserCheck,
+    color: '#4F46E5',
+    bg: 'bg-indigo-50',
   },
 ];
 
@@ -202,6 +336,7 @@ const STATUS_CONFIG: Record<StaffStatus, { cls: string; dot: string }> = {
   'On Call': { cls: 'bg-amber-50 text-amber-700 border border-amber-200', dot: 'bg-amber-500' },
   'In Review': { cls: 'bg-blue-50 text-blue-700 border border-blue-200', dot: 'bg-blue-500' },
   Offline: { cls: 'bg-red-50 text-red-700 border border-red-200', dot: 'bg-red-500' },
+  Inactive: { cls: 'bg-slate-100 text-slate-500 border border-slate-300', dot: 'bg-slate-400' },
 };
 
 const PAGE_SIZE = 10;
@@ -210,11 +345,53 @@ export default function HrWorkforcePage() {
   const { staffToken, activeRole } = useAuthStore();
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const [loading, setLoading] = useState(true);
+  const [reloadTick, setReloadTick] = useState(0);
   const [search, setSearch] = useState('');
   const [deptFilter, setDeptFilter] = useState('all');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(PAGE_SIZE);
-  const [activeMenuId, setActiveMenuId] = useState<number | null>(null);
+  const [menuStaff, setMenuStaff] = useState<{
+    staff: StaffMember;
+    top: number;
+    left: number;
+    up: boolean;
+  } | null>(null);
+
+  const MENU_W = 176;
+  const MENU_H = 130;
+  const openRowMenu = (staff: StaffMember, e: React.MouseEvent) => {
+    if (menuStaff?.staff.id === staff.id) {
+      setMenuStaff(null);
+      return;
+    }
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const up = rect.bottom + MENU_H + 8 > window.innerHeight;
+    setMenuStaff({
+      staff,
+      top: up ? rect.top - MENU_H - 4 : rect.bottom + 4,
+      left: Math.max(8, Math.min(rect.right - MENU_W, window.innerWidth - MENU_W - 8)),
+      up,
+    });
+  };
+
+  // Close the row action menu on outside click / scroll / resize
+  useEffect(() => {
+    if (!menuStaff) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as HTMLElement;
+      if (t.closest('[data-row-menu]') || t.closest('[data-row-menu-btn]')) return;
+      setMenuStaff(null);
+    };
+    const onScroll = () => setMenuStaff(null);
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onScroll);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onScroll);
+    };
+  }, [menuStaff]);
 
   // Modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -240,6 +417,14 @@ export default function HrWorkforcePage() {
     activeRole === RoleType.ADMIN ||
     activeRoleStr.includes('admin') ||
     activeRoleStr.includes('super');
+  const showLastLogin = canSeeLastLoginColumn(activeRole);
+  const employeeExportColumns: ExportColumn<StaffMember>[] = showLastLogin
+    ? [
+        ...baseEmployeeExportColumns,
+        { header: 'Last Login', value: (row) => fmtIST(row.lastLoginAt) },
+        { header: 'Action', value: () => '' },
+      ]
+    : [...baseEmployeeExportColumns, { header: 'Action', value: () => '' }];
   // Get allowed departments from visibility map; null = no restriction
   const allowedDepts = isSuperAdmin ? null : (ROLE_VISIBILITY[activeRole] ?? null);
 
@@ -264,7 +449,7 @@ export default function HrWorkforcePage() {
       contact: '',
       password: '',
       role_id: defaultCreateRoleId,
-      permissions: ROLE_DEFAULT_PERMISSIONS[defaultCreateRoleId] || [],
+      permissions: workforceRoleDefaults(defaultCreateRoleId) || [],
     });
     setActionError(null);
     setShowAddModal(true);
@@ -276,12 +461,14 @@ export default function HrWorkforcePage() {
       name: staff.name || '',
       email: staff.email || '',
       contact: staff.contact || '',
-      password: staff.password || 'Password@123',
+      // Never prefill a password — users-table rows have no password and
+      // a fake default would overwrite the real password_hash on save
+      password: staff.password || '',
       role_id: staff.roleId || defaultCreateRoleId,
       permissions:
         Array.isArray(staff.permissions) && staff.permissions.length > 0
           ? staff.permissions
-          : ROLE_DEFAULT_PERMISSIONS[staff.roleId] || [],
+          : workforceRoleDefaults(staff.roleId) || [],
     });
     setActionError(null);
     setShowAddModal(true);
@@ -291,7 +478,7 @@ export default function HrWorkforcePage() {
     setForm((p) => ({
       ...p,
       role_id: roleId,
-      permissions: ROLE_DEFAULT_PERMISSIONS[roleId] || [],
+      permissions: workforceRoleDefaults(roleId) || [],
     }));
 
   const togglePermission = (key: string) =>
@@ -305,7 +492,7 @@ export default function HrWorkforcePage() {
     });
 
   const resetToRoleDefaults = () =>
-    setForm((p) => ({ ...p, permissions: ROLE_DEFAULT_PERMISSIONS[p.role_id] || [] }));
+    setForm((p) => ({ ...p, permissions: workforceRoleDefaults(p.role_id) || [] }));
   const selectAllPermissions = () => setForm((p) => ({ ...p, permissions: ['*'] }));
 
   // Auto-reset department filter whenever active role changes
@@ -314,14 +501,14 @@ export default function HrWorkforcePage() {
     setPage(1);
   }, [activeRole]);
 
-  // Fetch staff
+  // Fetch staff — users table is the source of truth (user_type = role code)
   useEffect(() => {
     setLoading(true);
     const loadStaff = async () => {
       const endpoints = [
-        '/v1/crm/users',
-        `${API_BASE}/v1/crm/users`,
-        `${API_BASE_URL}/v1/crm/users`,
+        '/v1/crm/users-directory',
+        `${API_BASE}/v1/crm/users-directory`,
+        `${API_BASE_URL}/v1/crm/users-directory`,
       ];
 
       for (const url of endpoints) {
@@ -332,39 +519,68 @@ export default function HrWorkforcePage() {
             const list = data?.data || data?.users;
             if (data?.success && Array.isArray(list) && list.length > 0) {
               const mapped: StaffMember[] = list.map((u: any) => {
-                const rId = Number(u.role_id || u.roleId || 7);
+                const ut =
+                  u.user_type === null || u.user_type === undefined ? null : Number(u.user_type);
+                const isPartner = ut === 8 && u.source === 'users';
+                const staffRid =
+                  u.staff_role_id === null || u.staff_role_id === undefined
+                    ? null
+                    : Number(u.staff_role_id);
+                const assignedRid =
+                  u.assigned_role_id === null || u.assigned_role_id === undefined
+                    ? null
+                    : Number(u.assigned_role_id);
+                const rId = assignedRid ?? staffRid ?? USER_TYPE_TO_RBAC[ut ?? -1] ?? 7;
                 const roleObj = ROLES.find((r) => r.id === rId);
-                const computedDeptKey = getDeptKey(u, roleObj);
-                const dateStr = String(u.created_at || u.createdAt || '');
+                const deptKey =
+                  assignedRid && ROLE_ID_TO_DEPT[assignedRid]
+                    ? ROLE_ID_TO_DEPT[assignedRid]
+                    : ut !== null
+                      ? (USER_TYPE_TO_DEPT[ut] ?? 'support')
+                      : ((staffRid ? ROLE_ID_TO_DEPT[staffRid] : undefined) ??
+                        getDeptKey({ role_id: rId }, roleObj));
+                const dateStr = String(u.created_at || '');
 
                 let perms: string[] = [];
                 if (typeof u.permissions === 'string') {
                   try {
                     perms = JSON.parse(u.permissions);
-                  } catch (e) {
+                  } catch {
                     perms = [];
                   }
                 } else if (Array.isArray(u.permissions)) {
                   perms = u.permissions;
                 }
 
+                const active = u.is_active !== false;
+                const online = u.is_online === true || Number(u.is_online) === 1;
+
                 return {
-                  id: Number(u.id),
-                  name: u.name || u.username || u.email?.split('@')[0] || 'Staff User',
-                  role: u.role_name || u.position || roleObj?.name || 'Staff Employee',
+                  // staff_users ids are offset so they never collide with users ids
+                  id: u.source === 'staff_users' ? 2000000 + Number(u.id) : Number(u.id),
+                  staffUserId: u.staff_user_id ? Number(u.staff_user_id) : null,
+                  source: u.source === 'staff_users' ? 'staff_users' : 'users',
+                  userType: ut,
+                  isPartner,
+                  partnerId: isPartner ? Number(u.id) : undefined,
+                  name: u.name || u.email?.split('@')[0] || 'Staff User',
+                  role: assignedRid
+                    ? roleObj?.name || u.role_name || 'Staff Employee'
+                    : u.role_name || roleObj?.name || 'Staff Employee',
                   roleId: rId,
-                  dept: u.department || roleObj?.group || 'Sales',
-                  deptKey: computedDeptKey,
-                  contact: u.phone || u.contact || '',
+                  dept: DEPT_LABELS[deptKey] || roleObj?.group || 'Sales',
+                  deptKey,
+                  contact: u.phone || '',
                   email: u.email || '',
-                  password: u.password_hash || u.password || 'Password@123',
-                  status: u.is_active ? 'Online' : 'Offline',
+                  password: u.password || undefined,
+                  status: !active ? 'Inactive' : online ? 'Online' : 'On Call',
                   joiningDate: dateStr.includes('T') ? dateStr.split('T')[0] : dateStr || '—',
+                  lastLoginAt: u.last_login_at ?? null,
                   permissions: perms,
                 };
               });
 
-              console.log(`[Workforce] Successfully loaded ${mapped.length} users from API`);
+              console.log(`[Workforce] Loaded ${mapped.length} employees from users-directory`);
               setStaffList(mapped);
               return; // Success!
             }
@@ -374,145 +590,12 @@ export default function HrWorkforcePage() {
         }
       }
 
-      console.warn('[Workforce] All API endpoints failed, using fallback list');
-      setStaffList([
-        {
-          id: 1,
-          name: 'Super Admin',
-          role: 'Super Admin',
-          roleId: 1,
-          dept: 'Executive',
-          deptKey: 'hr',
-          contact: '0123456789',
-          email: 'admin@etaxwala.com',
-          status: 'Online',
-          joiningDate: '2026-01-01',
-        },
-        {
-          id: 2,
-          name: 'General Administrator',
-          role: 'Admin',
-          roleId: 2,
-          dept: 'Executive',
-          deptKey: 'hr',
-          contact: '9876543211',
-          email: 'general.admin@etaxwala.com',
-          status: 'Online',
-          joiningDate: '2026-01-01',
-        },
-        {
-          id: 3,
-          name: 'Operations Manager',
-          role: 'Operations Manager',
-          roleId: 3,
-          dept: 'Operations',
-          deptKey: 'operations',
-          contact: '9876543212',
-          email: 'ops.manager@etaxwala.com',
-          status: 'Online',
-          joiningDate: '2026-01-01',
-        },
-        {
-          id: 4,
-          name: 'Sales Manager',
-          role: 'Sales Manager',
-          roleId: 4,
-          dept: 'Sales',
-          deptKey: 'sales',
-          contact: '9876543213',
-          email: 'sales.manager@etaxwala.com',
-          status: 'Online',
-          joiningDate: '2026-01-01',
-        },
-        {
-          id: 5,
-          name: 'Marketing Manager',
-          role: 'Marketing Manager',
-          roleId: 5,
-          dept: 'Marketing',
-          deptKey: 'hr',
-          contact: '9876543214',
-          email: 'marketing@etaxwala.com',
-          status: 'Online',
-          joiningDate: '2026-01-01',
-        },
-        {
-          id: 6,
-          name: 'Franchise Manager',
-          role: 'Franchise Manager',
-          roleId: 6,
-          dept: 'Partners',
-          deptKey: 'franchise',
-          contact: '9876543215',
-          email: 'franchise@etaxwala.com',
-          status: 'Online',
-          joiningDate: '2026-01-01',
-        },
-        {
-          id: 7,
-          name: 'Priya Sharma',
-          role: 'Sales Employee',
-          roleId: 7,
-          dept: 'Sales',
-          deptKey: 'sales',
-          contact: '9876543216',
-          email: 'priya.sales@etaxwala.com',
-          status: 'Online',
-          joiningDate: '2026-01-01',
-        },
-        {
-          id: 8,
-          name: 'Rahul Verma',
-          role: 'Operations Employee',
-          roleId: 8,
-          dept: 'Operations',
-          deptKey: 'operations',
-          contact: '9876543217',
-          email: 'rahul.ops@etaxwala.com',
-          status: 'Online',
-          joiningDate: '2026-01-01',
-        },
-        {
-          id: 10,
-          name: 'Franchise Partner',
-          role: 'Franchise Partner',
-          roleId: 10,
-          dept: 'Partners',
-          deptKey: 'franchise',
-          contact: '9876543218',
-          email: 'field.partner@etaxwala.com',
-          status: 'Online',
-          joiningDate: '2026-01-01',
-        },
-        {
-          id: 12,
-          name: 'QC Reviewer',
-          role: 'Operations Assistant',
-          roleId: 12,
-          dept: 'Operations',
-          deptKey: 'operations',
-          contact: '9876543219',
-          email: 'qc.reviewer@etaxwala.com',
-          status: 'Online',
-          joiningDate: '2026-01-01',
-        },
-        {
-          id: 13,
-          name: 'Sales Assistant',
-          role: 'Sales Assistant',
-          roleId: 13,
-          dept: 'Sales',
-          deptKey: 'sales',
-          contact: '9876543220',
-          email: 'assistant.sales@etaxwala.com',
-          status: 'Online',
-          joiningDate: '2026-01-01',
-        },
-      ]);
+      console.warn('[Workforce] All API endpoints failed');
+      setStaffList([]);
     };
 
     loadStaff().finally(() => setLoading(false));
-  }, []);
+  }, [reloadTick]);
 
   // Save employee (Handles both Add & Edit)
   const handleSaveEmployee = async (e: React.FormEvent) => {
@@ -523,36 +606,71 @@ export default function HrWorkforcePage() {
     const roleName = selectedRole?.name || 'Staff Employee';
 
     try {
-      if (editingStaffId) {
-        // UPDATE existing employee
-        let res = await fetch(`/v1/crm/users/${editingStaffId}`, {
+      const editingMember = editingStaffId ? staffList.find((s) => s.id === editingStaffId) : null;
+
+      // Franchise partner edit → users table via franchise endpoint
+      if (editingStaffId && editingMember?.isPartner) {
+        const partnerDbId = editingMember.partnerId;
+        if (!partnerDbId) {
+          setActionError('Partner id missing — please refresh and try again');
+          return;
+        }
+        const payload: any = {
+          username: form.name,
+          email: form.email,
+          contact: form.contact,
+        };
+        if (form.password) payload.password = form.password;
+        const res = await fetch(`${API_BASE}/v1/crm/franchise-manage-employee/${partnerDbId}`, {
           method: 'PUT',
           headers: authHeaders,
-          body: JSON.stringify({
-            name: form.name,
-            email: form.email,
-            phone: form.contact,
-            password: form.password,
-            role_id: form.role_id,
-            position: roleName,
-            permissions: form.permissions,
-          }),
-        }).catch(() => null);
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          setActionError(data?.error || 'Failed to update franchise partner');
+          return;
+        }
+        setStaffList((prev) =>
+          prev.map((s) =>
+            s.id === editingStaffId
+              ? { ...s, name: form.name, email: form.email, contact: form.contact }
+              : s
+          )
+        );
+        setActionSuccess(`Franchise partner "${form.name}" updated successfully.`);
+        setShowAddModal(false);
+        return;
+      }
 
-        if (!res || !res.ok) {
-          res = await fetch(`${API_BASE}/v1/crm/users/${editingStaffId}`, {
-            method: 'PUT',
-            headers: authHeaders,
-            body: JSON.stringify({
-              name: form.name,
-              email: form.email,
-              phone: form.contact,
-              password: form.password,
-              role_id: form.role_id,
-              position: roleName,
-              permissions: form.permissions,
-            }),
-          });
+      if (editingStaffId) {
+        // UPDATE existing employee — directory endpoint handles both
+        // users-table and staff_users rows and syncs the email-matched twin
+        const targetSource = editingMember?.source === 'staff_users' ? 'staff_users' : 'users';
+        const targetId =
+          targetSource === 'staff_users' ? editingMember?.staffUserId : editingMember?.id;
+        if (!targetId) {
+          setActionError('Cannot edit this record.');
+          return;
+        }
+        const payload = {
+          name: form.name,
+          email: form.email,
+          phone: form.contact,
+          password: form.password,
+          role_id: form.role_id,
+          position: roleName,
+          permissions: form.permissions,
+        };
+        const res = await fetch(`${API_BASE}/v1/crm/directory/${targetSource}/${targetId}`, {
+          method: 'PUT',
+          headers: authHeaders,
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          setActionError(data?.error || 'Failed to update employee');
+          return;
         }
 
         const computedDeptKey = getDeptKey({ role_id: form.role_id }, selectedRole);
@@ -578,6 +696,29 @@ export default function HrWorkforcePage() {
         setActionSuccess(`Employee "${form.name}" updated successfully.`);
         setShowAddModal(false);
       } else {
+        // CREATE — Franchise Partner (role_id 10) lives in `users` table, not staff_users
+        if (form.role_id === 10) {
+          const res = await fetch(`${API_BASE}/v1/crm/franchise-manage-employee`, {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({
+              username: form.name,
+              email: form.email,
+              contact: form.contact,
+              password: form.password || 'Password@123',
+            }),
+          });
+          const data = await res.json().catch(() => null);
+          if (!res.ok || !data?.success) {
+            setActionError(data?.error || 'Failed to add franchise partner');
+            return;
+          }
+          setActionSuccess(`Franchise partner "${form.name}" added successfully.`);
+          setShowAddModal(false);
+          setReloadTick((t) => t + 1); // refetch so real partner id/inquiry link load
+          return;
+        }
+
         // CREATE new employee
         let res = await fetch(`/v1/crm/users`, {
           method: 'POST',
@@ -611,11 +752,30 @@ export default function HrWorkforcePage() {
 
         const data = res ? await res.json() : null;
         const createdUser = data?.data;
-        const newId = createdUser?.id ? Number(createdUser.id) : Date.now();
+        const createdStaffId = createdUser?.id ? Number(createdUser.id) : null;
         const computedDeptKey = getDeptKey({ role_id: form.role_id }, selectedRole);
+        // RBAC role -> legacy users.user_type (reverse of USER_TYPE_TO_RBAC)
+        const rbacToUserType: Record<number, number> = {
+          1: 1,
+          2: 2,
+          4: 3,
+          3: 4,
+          6: 5,
+          7: 6,
+          8: 7,
+          10: 8,
+          12: 9,
+          11: 10,
+          5: 11,
+          14: 12,
+        };
 
         const newStaff: StaffMember = {
-          id: newId,
+          // offset staff_users ids so they never collide with users ids
+          id: createdStaffId ? 2000000 + createdStaffId : Date.now(),
+          staffUserId: createdStaffId,
+          source: 'staff_users',
+          userType: rbacToUserType[form.role_id] ?? null,
           name: form.name,
           role: roleName,
           roleId: form.role_id,
@@ -642,8 +802,56 @@ export default function HrWorkforcePage() {
 
   // Remove employee
   const handleRemoveEmployee = async (id: number) => {
+    const member = staffList.find((s) => s.id === id);
+    if (!member) return;
     setStaffList((prev) => prev.filter((s) => s.id !== id));
-    fetch(`/v1/crm/users/${id}`, { method: 'DELETE', headers: authHeaders }).catch(() => null);
+    if (member.isPartner) {
+      const partnerDbId = member.partnerId ?? id;
+      fetch(`${API_BASE}/v1/crm/franchise-manage-employee/${partnerDbId}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      }).catch(() => null);
+    } else {
+      const source = member.source === 'staff_users' ? 'staff_users' : 'users';
+      const targetId = source === 'staff_users' ? member.staffUserId : member.id;
+      if (targetId) {
+        fetch(`${API_BASE}/v1/crm/directory/${source}/${targetId}`, {
+          method: 'DELETE',
+          headers: authHeaders,
+        }).catch(() => null);
+      }
+    }
+  };
+
+  // Activate / deactivate — record stays, pickers hide them
+  const handleToggleStatus = async (member: StaffMember) => {
+    const source = member.source === 'staff_users' ? 'staff_users' : 'users';
+    const targetId = source === 'staff_users' ? member.staffUserId : member.id;
+    if (!targetId) {
+      setActionError('Cannot update status for this record.');
+      return;
+    }
+    const activating = member.status === 'Inactive';
+    try {
+      const res = await fetch(`${API_BASE}/v1/crm/directory-status`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ source, id: targetId, active: activating }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        setActionError(data?.error || 'Failed to update employee status');
+        return;
+      }
+      setStaffList((prev) =>
+        prev.map((s) =>
+          s.id === member.id ? { ...s, status: activating ? 'On Call' : 'Inactive' } : s
+        )
+      );
+      setActionSuccess(`${member.name} ${activating ? 'activated' : 'deactivated'}.`);
+    } catch {
+      setActionError('Network error. Failed to update status.');
+    }
   };
 
   // Filtering — Super Admin / Admin see all; others see only their dept
@@ -652,26 +860,40 @@ export default function HrWorkforcePage() {
   );
 
   const filtered = visibleStaff.filter((s) => {
-    const q = search.toLowerCase();
+    const q = search.trim().toLowerCase();
     const matchSearch =
-      !search ||
-      s.name.toLowerCase().includes(q) ||
-      s.role.toLowerCase().includes(q) ||
-      s.email.toLowerCase().includes(q) ||
-      s.contact.includes(search);
-    const matchDept = deptFilter === 'all' || s.deptKey === deptFilter;
-    return matchSearch && matchDept;
+      !q ||
+      (s.name || '').toLowerCase().includes(q) ||
+      (s.role || '').toLowerCase().includes(q) ||
+      (s.email || '').toLowerCase().includes(q) ||
+      (s.contact || '').toLowerCase().includes(q) ||
+      (s.dept || '').toLowerCase().includes(q) ||
+      String(s.id || '').includes(q);
+    const matchType = deptFilter === 'all' || String(s.userType ?? '') === deptFilter;
+    return matchSearch && matchType;
   });
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const paginated = filtered.slice((page - 1) * pageSize, page * pageSize);
+  const showingAllStaff = pageSize < 0;
+  const effectivePageSize = showingAllStaff ? Math.max(filtered.length, 1) : pageSize;
+  const totalPages = showingAllStaff
+    ? 1
+    : Math.max(1, Math.ceil(filtered.length / effectivePageSize));
+  const safePage = Math.min(page, totalPages);
+  const paginated = showingAllStaff
+    ? filtered
+    : filtered.slice((safePage - 1) * effectivePageSize, safePage * effectivePageSize);
 
   const getDeptCount = (key: string) =>
-    key === 'all' ? visibleStaff.length : visibleStaff.filter((s) => s.deptKey === key).length;
+    key === 'all'
+      ? visibleStaff.length
+      : visibleStaff.filter((s) => String(s.userType ?? '') === key).length;
 
   const visibleDepts = isSuperAdmin
-    ? DEPARTMENTS
-    : DEPARTMENTS.filter((d) => d.key === 'all' || allowedDepts?.includes(d.key));
+    ? USER_TYPE_FILTERS
+    : USER_TYPE_FILTERS.filter(
+        (d) =>
+          d.key === 'all' || allowedDepts?.some((dep) => USER_TYPE_TO_DEPT[Number(d.key)] === dep)
+      );
 
   const onlineCount = visibleStaff.filter((s) => s.status === 'Online').length;
 
@@ -799,35 +1021,19 @@ export default function HrWorkforcePage() {
         {/* Toolbar */}
         <div className="p-3 bg-slate-50/70 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 flex-wrap">
-            <div className="flex items-center gap-1.5 text-xs text-slate-600">
-              <span>Show</span>
-              <select
-                value={pageSize}
-                onChange={(e) => {
-                  setPageSize(Number(e.target.value));
-                  setPage(1);
-                }}
-                className="bg-white border border-slate-300 rounded px-2 py-1 text-xs font-semibold focus:outline-none"
-              >
-                <option value={10}>10</option>
-                <option value={25}>25</option>
-                <option value={50}>50</option>
-                <option value={100}>100</option>
-                <option value={500}>All (500)</option>
-              </select>
-              <span>entries</span>
-            </div>
-            <div className="flex items-center gap-1">
-              {['Copy', 'Excel', 'CSV', 'PDF', 'Print'].map((btn) => (
-                <button
-                  key={btn}
-                  onClick={() => alert(`${btn} export`)}
-                  className="px-2.5 py-1 text-[11px] font-semibold btn-multicolor rounded shadow-2xs transition-colors"
-                >
-                  {btn}
-                </button>
-              ))}
-            </div>
+            <ListExportToolbar
+              dashboard="employees"
+              title="Manage Employees"
+              columns={employeeExportColumns}
+              pageSize={pageSize}
+              entriesLabel
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setPage(1);
+              }}
+              buttonClassName="px-2.5 py-1 text-[11px] font-semibold btn-multicolor rounded shadow-2xs transition-colors"
+              loadRows={async () => filtered}
+            />
           </div>
 
           <div className="flex items-center gap-2">
@@ -861,13 +1067,17 @@ export default function HrWorkforcePage() {
                 <th className="py-2.5 px-3 font-bold">Department</th>
                 <th className="py-2.5 px-3 font-bold">Status</th>
                 <th className="py-2.5 px-3 font-bold">Joined</th>
+                {showLastLogin && <th className="py-2.5 px-3 font-bold">Last Login</th>}
                 <th className="py-2.5 px-3 font-bold text-center">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={10} className="py-12 text-center text-xs text-slate-500">
+                  <td
+                    colSpan={showLastLogin ? 11 : 10}
+                    className="py-12 text-center text-xs text-slate-500"
+                  >
                     <div className="flex items-center justify-center gap-2">
                       <div className="w-4 h-4 border-2 border-[#1E3A8A] border-t-transparent rounded-full animate-spin" />
                       Loading staff records from database...
@@ -876,7 +1086,10 @@ export default function HrWorkforcePage() {
                 </tr>
               ) : paginated.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="py-10 text-center text-xs text-slate-400">
+                  <td
+                    colSpan={showLastLogin ? 11 : 10}
+                    className="py-10 text-center text-xs text-slate-400"
+                  >
                     No employees found matching your filter.
                   </td>
                 </tr>
@@ -899,7 +1112,7 @@ export default function HrWorkforcePage() {
                       }
                     >
                       <td className="py-2.5 px-3 text-slate-400 font-mono">
-                        {(page - 1) * pageSize + idx + 1}
+                        {showingAllStaff ? idx + 1 : (safePage - 1) * effectivePageSize + idx + 1}
                       </td>
                       <td className="py-2.5 px-3">
                         <div className="flex items-center gap-2">
@@ -933,7 +1146,7 @@ export default function HrWorkforcePage() {
                         {staff.contact || '—'}
                       </td>
                       <td className="py-2.5 px-3 font-mono text-[11px] text-slate-700 font-semibold">
-                        {staff.password || 'Password@123'}
+                        {staff.password || '—'}
                       </td>
                       <td className="py-2.5 px-3 text-slate-600 font-medium">{staff.dept}</td>
                       <td className="py-2.5 px-3">
@@ -947,37 +1160,19 @@ export default function HrWorkforcePage() {
                       <td className="py-2.5 px-3 text-slate-500 whitespace-nowrap">
                         {staff.joiningDate}
                       </td>
+                      {showLastLogin && (
+                        <td className="py-2.5 px-3 text-slate-500 whitespace-nowrap text-[11px]">
+                          {fmtIST(staff.lastLoginAt)}
+                        </td>
+                      )}
                       <td className="py-2.5 px-3 text-center relative">
                         <button
-                          onClick={() =>
-                            setActiveMenuId(activeMenuId === staff.id ? null : staff.id)
-                          }
+                          data-row-menu-btn
+                          onClick={(e) => openRowMenu(staff, e)}
                           className="p-1 hover:bg-slate-200 rounded text-slate-600"
                         >
                           <MoreVertical className="w-4 h-4" />
                         </button>
-                        {activeMenuId === staff.id && (
-                          <div className="absolute right-4 top-8 z-30 w-40 bg-white rounded-lg shadow-xl border border-slate-200 py-1 text-left text-xs">
-                            <button
-                              onClick={() => {
-                                openEditModal(staff);
-                                setActiveMenuId(null);
-                              }}
-                              className="w-full px-3 py-1.5 hover:bg-slate-50 text-slate-700 font-medium block"
-                            >
-                              Edit Employee
-                            </button>
-                            <button
-                              onClick={() => {
-                                handleRemoveEmployee(staff.id);
-                                setActiveMenuId(null);
-                              }}
-                              className="w-full px-3 py-1.5 hover:bg-red-50 text-red-600 font-medium block"
-                            >
-                              Remove Employee
-                            </button>
-                          </div>
-                        )}
                       </td>
                     </tr>
                   );
@@ -990,8 +1185,17 @@ export default function HrWorkforcePage() {
         {/* Pagination Bar */}
         <div className="p-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
           <span>
-            Showing {filtered.length === 0 ? 0 : (page - 1) * pageSize + 1} to{' '}
-            {Math.min(page * pageSize, filtered.length)} of {filtered.length} entries
+            Showing{' '}
+            {filtered.length === 0
+              ? 0
+              : showingAllStaff
+                ? 1
+                : (safePage - 1) * effectivePageSize + 1}{' '}
+            to{' '}
+            {showingAllStaff
+              ? filtered.length
+              : Math.min(safePage * effectivePageSize, filtered.length)}{' '}
+            of {filtered.length} entries
           </span>
           <div className="flex items-center gap-1">
             <button
@@ -1247,6 +1451,46 @@ export default function HrWorkforcePage() {
           </div>
         </div>
       )}
+
+      {/* Row action menu — portaled to body so the table's overflow container
+          can never clip it; positioned fixed near the clicked button. */}
+      {menuStaff &&
+        createPortal(
+          <div
+            data-row-menu
+            style={{ top: menuStaff.top, left: menuStaff.left, width: MENU_W }}
+            className="fixed z-[100] bg-white rounded-lg shadow-xl border border-slate-200 py-1 text-left text-xs"
+          >
+            <button
+              onClick={() => {
+                openEditModal(menuStaff.staff);
+                setMenuStaff(null);
+              }}
+              className="w-full px-3 py-1.5 hover:bg-slate-50 text-slate-700 font-medium block"
+            >
+              Edit Employee
+            </button>
+            <button
+              onClick={() => {
+                handleToggleStatus(menuStaff.staff);
+                setMenuStaff(null);
+              }}
+              className="w-full px-3 py-1.5 hover:bg-slate-50 text-slate-700 font-medium block"
+            >
+              {menuStaff.staff.status === 'Inactive' ? 'Activate' : 'Deactivate'}
+            </button>
+            <button
+              onClick={() => {
+                handleRemoveEmployee(menuStaff.staff.id);
+                setMenuStaff(null);
+              }}
+              className="w-full px-3 py-1.5 hover:bg-red-50 text-red-600 font-medium block"
+            >
+              Remove Employee
+            </button>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

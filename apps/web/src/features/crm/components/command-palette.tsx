@@ -36,6 +36,7 @@ const STATIC_PAGES: Omit<CommandItem, 'action'>[] = [
   { id: 'tasks', type: 'page', label: '10-Stage Task Engine', description: '4,911 active tasks', icon: ClipboardList, iconColor: '#7C3AED', tags: ['operations', 'tasks', 'kanban', 'milestones'] },
   { id: 'quotations', type: 'page', label: 'Quotations Manager', description: '3.7k+ quotes', icon: FileText, iconColor: '#D97706', tags: ['quotes', 'pricing', 'sales'] },
   { id: 'accounts', type: 'page', label: 'Accounts & Billing', description: 'GST invoices, payments', icon: Building, iconColor: '#9333EA' },
+  { id: 'disbursements', type: 'page', label: 'Accounts Disbursement Tracker', description: 'Accept, pay, and track staff money requests', icon: Building, iconColor: '#1B365D', tags: ['accounts', 'utr', 'float'] },
   { id: 'franchise', type: 'page', label: 'Franchise & Partner Hub', description: '124+ centers pan-India', icon: Briefcase, iconColor: '#D97706' },
   { id: 'sales-manager', type: 'page', label: 'Sales Manager Dashboard', description: 'Conversion metrics', icon: PhoneCall, iconColor: '#003A66' },
 ];
@@ -52,6 +53,7 @@ const ROUTE_MAP: Record<string, string> = {
   tasks: '/crm/tasks',
   quotations: '/crm/quotations',
   accounts: '/crm/accounts',
+  disbursements: '/crm/disbursements',
   franchise: '/crm/franchise',
   'sales-manager': '/crm',
 };

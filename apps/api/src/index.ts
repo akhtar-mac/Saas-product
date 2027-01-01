@@ -20,10 +20,13 @@ import integrationsRoutes from './routes/integrations.routes.js';
 import chatRoutes from './routes/chat.routes.js';
 import hrRoutes from './routes/hr.routes.js';
 import marketingRoutes from './routes/marketing.routes.js';
+import marketingAutomationRoutes from './marketing-automation/routes.js';
+import { startMarketingWorker } from './marketing-automation/worker.js';
 import itDeskRoutes from './routes/it-desk.routes.js';
 import infrastructureRoutes from './routes/infrastructure.routes.js';
 import aiAutomationRoutes from './routes/ai-automation.routes.js';
 import disbursementRoutes from './routes/disbursement.routes.js';
+import publicInquiryRoutes from './routes/public-inquiry.routes.js';
 import desktrackRoutes from './routes/desktrack.routes.js';
 import desktopClientRoutes from './routes/desktop-client.routes.js';
 import { rbacGuard } from './rbac/route-guard.js';
@@ -129,8 +132,13 @@ app.use('/v1/crm/profile', profileRoutes);
 app.use('/v1/staff/profile', profileRoutes);
 app.use('/v1/crm/hrms', hrmsRoutes);
 app.use('/v1/staff/hrms', hrmsRoutes);
+app.use('/v1/crm/marketing-automation', marketingAutomationRoutes);
+app.use('/v1/staff/marketing-automation', marketingAutomationRoutes);
 app.use('/v1/crm/desktrack', desktrackRoutes);
 app.use('/v1/staff/desktrack', desktrackRoutes);
+
+// ─── Public franchise partner inquiry form (no auth) ─────────────────────────
+app.use('/v1/public', publicInquiryRoutes);
 
 app.use('/v1/crm', crmRoutes);
 
@@ -301,6 +309,7 @@ app.use(errorHandler);
 
 // ─── Start Server with WebSocket Support ──────────────────────────────────────
 httpServer.listen(env.PORT, () => {
+  startMarketingWorker();
   logger.info('✅ ETaxwala 2.0 API Server running with WebSockets', {
     port: env.PORT,
     env: env.NODE_ENV,

@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   ChevronDown,
   CheckCircle2,
+  Phone,
 } from 'lucide-react';
 
 import { useAuthStore } from '@/store/auth-store';
@@ -49,8 +50,8 @@ export const RequestMoneyModal: React.FC<RequestMoneyModalProps> = ({
   const [category, setCategory] = useState(CATEGORIES[0].value);
   const [clientRef, setClientRef] = useState('');
   const [description, setDescription] = useState('');
-  const [paymentMode, setPaymentMode] = useState<'upi' | 'qr'>('qr');
   const [upiId, setUpiId] = useState('');
+  const [payeePhone, setPayeePhone] = useState('');
   const [selectedQrFile, setSelectedQrFile] = useState<File | null>(null);
   const [qrPreview, setQrPreview] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -85,13 +86,13 @@ export const RequestMoneyModal: React.FC<RequestMoneyModalProps> = ({
       return;
     }
 
-    if (paymentMode === 'upi' && !upiId.trim()) {
-      setErrorMsg('Please enter a valid UPI ID (e.g. name@icici).');
+    const phoneDigits = payeePhone.replace(/\D/g, '');
+    if (!upiId.trim() && !selectedQrFile && !payeePhone.trim()) {
+      setErrorMsg('Please provide a UPI ID, upload a QR code, or enter a phone number.');
       return;
     }
-
-    if (paymentMode === 'qr' && !selectedQrFile) {
-      setErrorMsg('Please attach/upload a QR code image to scan.');
+    if (payeePhone.trim() && (phoneDigits.length < 10 || phoneDigits.length > 15)) {
+      setErrorMsg('Please enter a valid phone number with 10 to 15 digits.');
       return;
     }
 
@@ -105,11 +106,9 @@ export const RequestMoneyModal: React.FC<RequestMoneyModalProps> = ({
       if (clientRef.trim()) formData.append('clientRef', clientRef.trim());
       if (conversationId) formData.append('conversationId', conversationId.toString());
 
-      if (paymentMode === 'upi') {
-        formData.append('upiId', upiId.trim());
-      } else if (selectedQrFile) {
-        formData.append('qrCode', selectedQrFile);
-      }
+      if (upiId.trim()) formData.append('upiId', upiId.trim());
+      if (payeePhone.trim()) formData.append('payeePhone', payeePhone.trim());
+      if (selectedQrFile) formData.append('qrCode', selectedQrFile);
 
       const res = await fetch(`${API_BASE}/v1/disbursements/requests`, {
         method: 'POST',
@@ -248,105 +247,103 @@ export const RequestMoneyModal: React.FC<RequestMoneyModalProps> = ({
             <label className="text-[11px] font-extrabold uppercase tracking-wider text-[#1B365D] block">
               Payment Destination <span className="text-rose-500">*</span>
             </label>
-            <div className="grid grid-cols-2 gap-1.5 bg-[#F5F3EC] p-1.5 rounded-2xl border border-[#EAE6DD]">
-              <button
-                type="button"
-                onClick={() => setPaymentMode('qr')}
-                className={`py-2 px-3 rounded-xl font-extrabold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer ${
-                  paymentMode === 'qr'
-                    ? 'bg-white text-[#1B365D] shadow-xs border border-[#EAE6DD]'
-                    : 'text-slate-500 hover:text-slate-900 hover:bg-white/40'
-                }`}
-              >
-                <QrCode className="w-4 h-4 text-[#0084D1]" />
-                <span>Upload QR Code</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setPaymentMode('upi')}
-                className={`py-2 px-3 rounded-xl font-extrabold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer ${
-                  paymentMode === 'upi'
-                    ? 'bg-white text-[#1B365D] shadow-xs border border-[#EAE6DD]'
-                    : 'text-slate-500 hover:text-slate-900 hover:bg-white/40'
-                }`}
-              >
-                <CreditCard className="w-4 h-4 text-[#7C3AED]" />
-                <span>Enter UPI ID</span>
-              </button>
+            <p className="text-[11px] text-slate-500">
+              Send a UPI ID, a QR code, or a phone number. At least one is required. You may send
+              more than one.
+            </p>
+
+            <div className="pt-1 space-y-1.5">
+              <label className="text-[11px] font-bold text-slate-600 flex items-center gap-1.5">
+                <CreditCard className="w-3.5 h-3.5 text-[#7C3AED]" />
+                UPI ID
+              </label>
+              <input
+                type="text"
+                value={upiId}
+                onChange={(e) => setUpiId(e.target.value)}
+                placeholder="e.g. merchant@icici or 9876543210@paytm"
+                className="w-full px-3.5 py-2.5 bg-white border border-[#EAE6DD] hover:border-[#0084D1]/40 focus:border-[#0084D1] focus:ring-4 focus:ring-[#0084D1]/10 rounded-xl font-mono text-xs text-[#1B365D] shadow-2xs transition-all outline-none"
+              />
             </div>
 
-            {paymentMode === 'upi' ? (
-              <div className="pt-1">
-                <input
-                  type="text"
-                  value={upiId}
-                  onChange={(e) => setUpiId(e.target.value)}
-                  placeholder="e.g. merchant@icici or 9876543210@paytm"
-                  className="w-full px-3.5 py-2.5 bg-white border border-[#EAE6DD] hover:border-[#0084D1]/40 focus:border-[#0084D1] focus:ring-4 focus:ring-[#0084D1]/10 rounded-xl font-mono text-xs text-[#1B365D] shadow-2xs transition-all outline-none"
-                />
-              </div>
-            ) : (
-              <div className="pt-1">
-                <input
-                  type="file"
-                  ref={fileInputRef}
-                  onChange={handleFileChange}
-                  accept="image/png,image/jpeg,image/webp,application/pdf"
-                  className="hidden"
-                />
+            <div className="pt-1 space-y-1.5">
+              <label className="text-[11px] font-bold text-slate-600 flex items-center gap-1.5">
+                <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                Phone number
+              </label>
+              <input
+                type="tel"
+                value={payeePhone}
+                onChange={(e) => setPayeePhone(e.target.value)}
+                placeholder="e.g. 9876543210"
+                className="w-full px-3.5 py-2.5 bg-white border border-[#EAE6DD] hover:border-[#0084D1]/40 focus:border-[#0084D1] focus:ring-4 focus:ring-[#0084D1]/10 rounded-xl font-mono text-xs text-[#1B365D] shadow-2xs transition-all outline-none"
+              />
+            </div>
 
-                {qrPreview ? (
-                  <div className="p-3 bg-white border border-emerald-200 rounded-2xl flex items-center justify-between shadow-2xs">
-                    <div className="flex items-center gap-3">
-                      <div className="relative">
-                        <img
-                          src={qrPreview}
-                          alt="QR Preview"
-                          className="w-13 h-13 object-contain rounded-xl border border-slate-200 bg-white p-1"
-                        />
-                        <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-white" />
-                      </div>
-                      <div>
-                        <p className="font-bold text-slate-800 text-xs truncate max-w-[200px]">
-                          {selectedQrFile?.name}
-                        </p>
-                        <p className="text-[11px] text-emerald-600 font-semibold flex items-center gap-1 mt-0.5">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> QR ready to scan
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedQrFile(null);
-                        setQrPreview(null);
-                      }}
-                      className="w-7 h-7 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 flex items-center justify-center transition-colors cursor-pointer"
-                      title="Remove QR"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ) : (
-                  <div
-                    onClick={() => fileInputRef.current?.click()}
-                    className="border-2 border-dashed border-blue-200/80 hover:border-[#0084D1] bg-gradient-to-b from-[#FAF9F5] to-white hover:bg-blue-50/20 rounded-2xl p-5 text-center cursor-pointer transition-all hover:shadow-2xs group space-y-1.5"
-                  >
-                    <div className="w-10 h-10 mx-auto rounded-xl bg-gradient-to-tr from-blue-500/10 to-indigo-500/10 border border-blue-200/60 text-[#0084D1] flex items-center justify-center group-hover:scale-105 transition-transform shadow-2xs">
-                      <Upload className="w-5 h-5 text-[#0084D1]" />
+            <div className="pt-1 space-y-1.5">
+              <label className="text-[11px] font-bold text-slate-600 flex items-center gap-1.5">
+                <QrCode className="w-3.5 h-3.5 text-[#0084D1]" />
+                QR Code
+              </label>
+              <input
+                type="file"
+                ref={fileInputRef}
+                onChange={handleFileChange}
+                accept="image/png,image/jpeg,image/webp,application/pdf"
+                className="hidden"
+              />
+
+              {qrPreview ? (
+                <div className="p-3 bg-white border border-emerald-200 rounded-2xl flex items-center justify-between shadow-2xs">
+                  <div className="flex items-center gap-3">
+                    <div className="relative">
+                      <img
+                        src={qrPreview}
+                        alt="QR Preview"
+                        className="w-13 h-13 object-contain rounded-xl border border-slate-200 bg-white p-1"
+                      />
+                      <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-white" />
                     </div>
                     <div>
-                      <p className="font-bold text-slate-800 text-xs group-hover:text-[#0084D1] transition-colors">
-                        Click to upload Payment QR Code screenshot
+                      <p className="font-bold text-slate-800 text-xs truncate max-w-[200px]">
+                        {selectedQrFile?.name}
                       </p>
-                      <p className="text-[10px] text-slate-400 mt-0.5">
-                        PNG, JPG, or WEBP up to 10MB
+                      <p className="text-[11px] text-emerald-600 font-semibold flex items-center gap-1 mt-0.5">
+                        <CheckCircle2 className="w-3.5 h-3.5" /> QR ready to scan
                       </p>
                     </div>
                   </div>
-                )}
-              </div>
-            )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedQrFile(null);
+                      setQrPreview(null);
+                    }}
+                    className="w-7 h-7 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 flex items-center justify-center transition-colors cursor-pointer"
+                    title="Remove QR"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <div
+                  onClick={() => fileInputRef.current?.click()}
+                  className="border-2 border-dashed border-blue-200/80 hover:border-[#0084D1] bg-gradient-to-b from-[#FAF9F5] to-white hover:bg-blue-50/20 rounded-2xl p-5 text-center cursor-pointer transition-all hover:shadow-2xs group space-y-1.5"
+                >
+                  <div className="w-10 h-10 mx-auto rounded-xl bg-gradient-to-tr from-blue-500/10 to-indigo-500/10 border border-blue-200/60 text-[#0084D1] flex items-center justify-center group-hover:scale-105 transition-transform shadow-2xs">
+                    <Upload className="w-5 h-5 text-[#0084D1]" />
+                  </div>
+                  <div>
+                    <p className="font-bold text-slate-800 text-xs group-hover:text-[#0084D1] transition-colors">
+                      Click to upload Payment QR Code screenshot
+                    </p>
+                    <p className="text-[10px] text-slate-400 mt-0.5">
+                      PNG, JPG, or WEBP up to 10MB
+                    </p>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Operational Description */}
@@ -386,7 +383,7 @@ export const RequestMoneyModal: React.FC<RequestMoneyModalProps> = ({
             <p className="text-[11px] text-slate-600 leading-relaxed font-medium">
               <strong className="text-[#1B365D] font-bold">Admin Audit Protocol:</strong> All money
               requests are audited by Admin. The Accounts Officer will fulfill the payment to your
-              attached QR/UPI and upload the bank receipt proof.
+              attached UPI ID, QR code, or phone number and record the bank UTR.
             </p>
           </div>
         </form>

@@ -312,7 +312,7 @@ export default function HrHolidaysPage() {
             <p>
               {confirm.kind === 'remove'
                 ? 'It will no longer show on profiles. It is kept in the history and the change is logged. Days already marked on the sheet stay as they are.'
-                : 'Everyone who is not marked yet for this day will be marked Holiday. Days already marked (present, WFH, leave…) are never changed.'}
+                : 'Everyone who is not marked yet for this day will be marked Holiday. Days already marked (present, leave…) are never changed.'}
             </p>
             <div className="flex justify-end gap-2">
               <button className="btn-outline btn-sm" onClick={() => setConfirm(null)}>

@@ -201,6 +201,18 @@ router.post('/staff/login', validateBody(StaffLoginSchema), async (req: Request,
     // 1. Try DB lookup in users table FIRST (for legacy users)
     let staffUser: any = null;
     let fromUsersTable = false;
+    let isBuiltinFallback = false;
+    let dbUnavailable = false;
+    const isDbConnErr = (err: unknown): boolean => {
+      const msg = String((err as any)?.message || err || '');
+      const code = String((err as any)?.code || '');
+      return (
+        code === 'P1001' ||
+        code === 'P1002' ||
+        msg.includes("Can't reach database server") ||
+        msg.includes('ECONNREFUSED')
+      );
+    };
     try {
       const uRes: any[] = await prisma.$queryRaw`
         SELECT * FROM users
@@ -211,7 +223,7 @@ router.post('/staff/login', validateBody(StaffLoginSchema), async (req: Request,
         const u = uRes[0];
         fromUsersTable = true;
         console.log('Login user from users table:', {
-          id: u.id,
+          id: String(u.id),
           username: u.username,
           user_type: u.user_type,
         });
@@ -350,8 +362,10 @@ router.post('/staff/login', validateBody(StaffLoginSchema), async (req: Request,
           permissions: JSON.stringify(resolvedPermissions),
         };
       }
-    } catch {
+    } catch (err) {
+      if (isDbConnErr(err)) dbUnavailable = true;
       staffUser = null;
+      fromUsersTable = false;
     }
 
     // 2. Try DB lookup in staff_users table if not in users
@@ -362,32 +376,46 @@ router.post('/staff/login', validateBody(StaffLoginSchema), async (req: Request,
             OR: [{ email: cleanEmail }, { name: cleanEmail }],
           },
         });
-      } catch {
+      } catch (err) {
+        if (isDbConnErr(err)) dbUnavailable = true;
         staffUser = null;
       }
 
       if (!staffUser) {
         try {
           const rawRes: any[] = await prisma.$queryRaw`
-            SELECT * FROM staff_users
+            SELECT id, name, email, password_hash, phone, role_id, roles, permissions,
+                   profile_photo, position, department, is_active, is_online, created_by,
+                   CAST(last_login_at AS CHAR) AS last_login_at, CAST(last_seen_at AS CHAR) AS last_seen_at,
+                   CAST(created_at AS CHAR) AS created_at, CAST(updated_at AS CHAR) AS updated_at
+            FROM staff_users
             WHERE LOWER(email) = ${cleanEmail} OR LOWER(name) = ${cleanEmail}
             LIMIT 1
           `;
           if (rawRes && rawRes[0]) {
             staffUser = rawRes[0];
           }
-        } catch {}
+        } catch (err) {
+          if (isDbConnErr(err)) dbUnavailable = true;
+        }
       }
     }
 
-    // 3. Builtin account fallback if user is not in database
+    if (!staffUser && dbUnavailable) {
+      return res.status(503).json({
+        success: false,
+        error: 'Database server is unreachable. Ensure MariaDB/Docker is running and try again.',
+      });
+    }
+
+    // 3. Builtin dev account fallback ONLY for explicit BUILTIN_ACCOUNTS (never arbitrary emails)
     if (!staffUser) {
-      // Built-in demo accounts (fixed password) exist for local/dev only.
       const builtin =
         env.NODE_ENV !== 'production'
           ? BUILTIN_ACCOUNTS.find((a) => a.email.toLowerCase() === cleanEmail)
           : undefined;
       if (builtin) {
+        isBuiltinFallback = true;
         staffUser = {
           id: builtin.id,
           email: builtin.email,
@@ -400,26 +428,7 @@ router.post('/staff/login', validateBody(StaffLoginSchema), async (req: Request,
           password_hash: '$2b$10$iJWGADi30072QuVY4VZude4JqQg9gZdcOKGRdsgqboaBKfycCSIlm', // 'etaxwala@2024'
           permissions: JSON.stringify(builtin.role_id === 1 ? ['*'] : []),
         };
-      } else if (env.NODE_ENV !== 'production') {
-        // Unrecognized email in dev mode -> default to Sales Employee (role 7) with input email
-        staffUser = {
-          id: 999,
-          email: cleanEmail,
-          name: cleanEmail.split('@')[0],
-          role_id: 7,
-          roles: JSON.stringify([7]),
-          position: 'Staff Employee',
-          department: 'Sales',
-          is_active: true,
-          permissions: JSON.stringify([
-            'dashboard:view',
-            'sales:view',
-            'leads:view',
-            'quotations:view',
-          ]),
-        };
       } else {
-        // In production: strictly reject unknown emails
         return res.status(401).json({
           success: false,
           error: 'Invalid email or password.',
@@ -427,14 +436,12 @@ router.post('/staff/login', validateBody(StaffLoginSchema), async (req: Request,
       }
     }
 
-    // Password verification: in development/demo mode, accept credentials for testing; in production enforce strict bcrypt
-    let isValid = env.NODE_ENV !== 'production';
-    if (!isValid) {
-      const storedHash = staffUser.password_hash;
-      if (storedHash) {
-        isValid = await bcrypt.compare(password, storedHash).catch(() => false);
-      }
-      if (!isValid && storedHash && storedHash === password) {
+    // Password verification: verify bcrypt or legacy plaintext match for every account
+    let isValid = false;
+    const storedHash = staffUser.password_hash;
+    if (storedHash) {
+      isValid = await bcrypt.compare(password, storedHash).catch(() => false);
+      if (!isValid && storedHash === password) {
         isValid = true;
       }
     }
@@ -491,11 +498,27 @@ router.post('/staff/login', validateBody(StaffLoginSchema), async (req: Request,
       assignedRoleIds = [staffUser.role_id];
     }
 
-    if (!fromUsersTable) {
+    const loginAt = new Date();
+    if (fromUsersTable) {
+      try {
+        await prisma.$executeRawUnsafe(
+          `UPDATE users SET last_login_at = ?, is_online = 1 WHERE id = ?`,
+          loginAt,
+          Number(staffUser.id)
+        );
+        if (staffUser.email) {
+          await prisma.$executeRawUnsafe(
+            `UPDATE staff_users SET last_login_at = ?, is_online = 1 WHERE LOWER(email) = LOWER(?)`,
+            loginAt,
+            String(staffUser.email)
+          );
+        }
+      } catch {}
+    } else if (!isBuiltinFallback) {
       try {
         await (prisma as any).staff_users.update({
           where: { id: staffUser.id },
-          data: { last_login_at: new Date(), is_online: true },
+          data: { last_login_at: loginAt, is_online: true },
         });
       } catch {}
     }

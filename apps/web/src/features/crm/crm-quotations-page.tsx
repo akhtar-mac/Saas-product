@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { API_BASE_URL } from '@/lib/api-base';
+import { useAuthStore } from '@/store/auth-store';
 import {
   FileSpreadsheet,
   Plus,
@@ -310,6 +311,8 @@ function numberToWords(num: number): string {
 
 export function CrmQuotationsPage() {
   const location = useLocation();
+  const { staffUser, staffToken } = useAuthStore();
+  const staffDisplayName = staffUser?.username || (staffUser as any)?.name || 'Sales Desk';
 
   const [quotations, setQuotations] = useState<QuotationRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -431,7 +434,7 @@ export function CrmQuotationsPage() {
             companyName: q.company_name || '',
             mobile: q.contact || q.mobile || '',
             email: q.email || '',
-            address: q.city || q.address || '',
+            address: [q.city, q.state].filter(Boolean).join(', ') || q.address || '',
             date: createdAt,
             validUntil: '',
             createdBy: q.created_by || 'Sales Desk',
@@ -505,7 +508,7 @@ export function CrmQuotationsPage() {
       address: [lead.city, lead.state].filter(Boolean).join(', ') || '',
       date: today,
       validUntil: validDate,
-      createdBy: 'Sales Desk',
+      createdBy: staffDisplayName,
       status: 'Draft',
       subject: lead.service ? `Quotation for ${lead.service}` : 'Tax & Legal Services Proposal',
       items: [defaultItem],
@@ -554,7 +557,7 @@ export function CrmQuotationsPage() {
       address: '',
       date: today,
       validUntil: validDate,
-      createdBy: 'Sales Desk',
+      createdBy: staffDisplayName,
       status: 'Draft',
       subject: 'Professional Tax & Legal Services Quotation',
       items: [
@@ -603,9 +606,16 @@ export function CrmQuotationsPage() {
     showToast(`Quotation copied as ${dup.quotationNo}`);
   };
 
-  const handleDelete = (id: string) => {
+  const handleDelete = async (id: string) => {
     if (window.confirm('Are you sure you want to delete this quotation?')) {
-      setQuotations(quotations.filter((q) => q.id !== id));
+      if (id.startsWith('db-')) {
+        const dbId = id.replace('db-', '');
+        await fetch(`${API_BASE}/v1/crm/quotations/${dbId}`, {
+          method: 'DELETE',
+          headers: staffToken ? { Authorization: `Bearer ${staffToken}` } : undefined,
+        }).catch(() => null);
+      }
+      setQuotations((prev) => prev.filter((q) => q.id !== id));
       showToast('Quotation deleted successfully');
     }
   };
@@ -745,37 +755,76 @@ export function CrmQuotationsPage() {
     });
   };
 
-  const handleSaveQuotation = () => {
+  const handleSaveQuotation = async () => {
     if (!activeQuote) return;
     if (!activeQuote.customerName.trim()) {
       alert('Please enter or select Customer Name.');
       return;
     }
 
-    const idx = quotations.findIndex((q) => q.id === activeQuote.id);
-    if (idx >= 0) {
-      const updated = [...quotations];
-      updated[idx] = activeQuote;
-      setQuotations(updated);
-    } else {
-      setQuotations([activeQuote, ...quotations]);
+    const totals = getTotals(activeQuote);
+    const serializedItems = activeQuote.items.map((it) => {
+      const svc = servicesList.find((s) => s.service_name === it.serviceName);
+      return {
+        service_id: svc?.service_id || null,
+        service_name: it.serviceName || 'Tax Advisory Service',
+        description: it.description || '',
+        qty: it.qty || 1,
+        unit_price: it.unitPrice || 0,
+        discount: it.discount || 0,
+      };
+    });
+
+    const isExistingDb = activeQuote.id.startsWith('db-');
+    const url = isExistingDb
+      ? `${API_BASE}/v1/crm/quotations/${activeQuote.id.replace('db-', '')}`
+      : `${API_BASE}/v1/crm/quotations`;
+
+    let savedRecord = activeQuote;
+    try {
+      const res = await fetch(url, {
+        method: isExistingDb ? 'PUT' : 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(staffToken ? { Authorization: `Bearer ${staffToken}` } : {}),
+        },
+        body: JSON.stringify({
+          lead_id: activeQuote.leadId || 1,
+          client_name: activeQuote.customerName,
+          total: totals.finalTotal,
+          note: activeQuote.subject || activeQuote.notes,
+          service_name: serializedItems[0]?.service_name || 'Tax Advisory Service',
+          created_by: activeQuote.createdBy || staffDisplayName,
+          overall_discount: activeQuote.overallDiscount || 0,
+          items: serializedItems,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (data?.success && data?.data?.id && !isExistingDb) {
+        const dbId = `db-${data.data.id}`;
+        const year = activeQuote.date?.slice(0, 4) || new Date().getFullYear();
+        savedRecord = {
+          ...activeQuote,
+          id: dbId,
+          quotationNo: `ETAX/${year}/${String(data.data.id).padStart(4, '0')}`,
+        };
+      }
+    } catch {
+      // Keep optimistic state fallback if offline
     }
 
-    // Persist new quotation to database API
-    const totals = getTotals(activeQuote);
-    fetch(`${API_BASE}/v1/crm/quotations`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        lead_id: activeQuote.leadId || 1,
-        client_name: activeQuote.customerName,
-        total: totals.finalTotal,
-        note: activeQuote.subject || activeQuote.notes,
-        service_name: activeQuote.items[0]?.serviceName || 'Tax Advisory Service',
-      }),
-    }).catch(() => {});
+    setQuotations((prev) => {
+      const idx = prev.findIndex((q) => q.id === activeQuote.id);
+      if (idx >= 0) {
+        const updated = [...prev];
+        updated[idx] = savedRecord;
+        return updated;
+      }
+      return [savedRecord, ...prev];
+    });
+    setActiveQuote(savedRecord);
 
-    showToast(`Quotation ${activeQuote.quotationNo} saved successfully!`);
+    showToast(`Quotation ${savedRecord.quotationNo} saved successfully!`);
     setCurrentView('list');
   };
 
@@ -794,36 +843,452 @@ export function CrmQuotationsPage() {
   };
 
   const filteredQuotations = quotations.filter((q) => {
-    const term = searchTerm.toLowerCase();
+    const term = searchTerm.trim().toLowerCase();
+    if (!term) return true;
+    const itemNames = (q.items || []).map((it) => it.serviceName || '').join(' ');
     return (
-      q.quotationNo.toLowerCase().includes(term) ||
-      q.customerName.toLowerCase().includes(term) ||
-      (q.companyName && q.companyName.toLowerCase().includes(term)) ||
-      q.mobile.includes(term)
+      (q.quotationNo || '').toLowerCase().includes(term) ||
+      (q.customerName || '').toLowerCase().includes(term) ||
+      (q.companyName || '').toLowerCase().includes(term) ||
+      (q.mobile || '').toLowerCase().includes(term) ||
+      (q.email || '').toLowerCase().includes(term) ||
+      (q.subject || '').toLowerCase().includes(term) ||
+      (q.createdBy || '').toLowerCase().includes(term) ||
+      (q.status || '').toLowerCase().includes(term) ||
+      itemNames.toLowerCase().includes(term)
     );
   });
+
+  const getPrintFileName = (q: QuotationRecord | null) => {
+    const cleanName = (q?.customerName || '')
+      .replace(/[\\/:*?"<>|]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const cleanDate = (q?.date || new Date().toISOString().split('T')[0])
+      .replace(/[\\/:*?"<>|]/g, '-')
+      .trim();
+    const baseName = cleanName || q?.quotationNo?.replace(/[\\/:*?"<>|]/g, '-') || 'Quotation';
+    return cleanDate ? `${baseName} - ${cleanDate}` : baseName;
+  };
+
+  // Use client name and date as PDF filename (document.title) whenever Print Preview is open
+  useEffect(() => {
+    if (currentView !== 'preview' || !activeQuote) return;
+    const prevTitle = document.title;
+    const targetTitle = getPrintFileName(activeQuote);
+    const applyTitle = () => {
+      document.title = targetTitle;
+    };
+    const restoreTitle = () => {
+      document.title = prevTitle;
+    };
+    applyTitle();
+    window.addEventListener('beforeprint', applyTitle);
+    window.addEventListener('afterprint', restoreTitle);
+    return () => {
+      window.removeEventListener('beforeprint', applyTitle);
+      window.removeEventListener('afterprint', restoreTitle);
+      restoreTitle();
+    };
+  }, [currentView, activeQuote]);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800 p-4 md:p-8 font-sans">
       <style>{`
         @media print {
+          /* 1. Page settings: Standard single-page A4 portrait */
+          @page {
+            size: A4 portrait;
+            margin: 8mm 10mm;
+          }
+
+          /* 2. Hide all outer CRM layout chrome, extension widgets, sidebars, headers, action bars, toasts */
+          aside,
+          header,
+          nav,
+          footer,
+          .no-print,
+          .crm-shell > aside,
+          .crm-shell header,
+          .crm-shell > div:first-child:not(.flex-1),
+          #sidebar-toggle-btn,
+          .fixed,
+          .sticky,
+          [role="dialog"],
+          html > *:not(body),
+          body > *:not(#root) {
+            display: none !important;
+            visibility: hidden !important;
+            opacity: 0 !important;
+            width: 0 !important;
+            height: 0 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            overflow: hidden !important;
+          }
+
+          /* Isolate visibility strictly to the quotation letterhead (prevents extension Shadow DOM / fixed widgets from printing) */
+          body * {
+            visibility: hidden !important;
+          }
+
+          .letterhead-container,
+          .letterhead-container * {
+            visibility: visible !important;
+          }
+
+          /* 3. Reset root/layout containers so they never clip A4 height */
+          html,
           body {
             background: #ffffff !important;
-            color: #000000 !important;
+            background-color: #ffffff !important;
+            color: #0f172a !important;
+            width: 100% !important;
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            overflow: visible !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
           }
-          .no-print {
-            display: none !important;
-          }
-          .print-only {
+
+          #root,
+          .crm-shell,
+          .crm-shell > div,
+          main,
+          .min-h-screen,
+          .max-w-4xl {
             display: block !important;
-          }
-          .letterhead-container {
-            box-shadow: none !important;
-            border: none !important;
+            position: static !important;
             margin: 0 !important;
             padding: 0 !important;
             width: 100% !important;
             max-width: 100% !important;
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            overflow: visible !important;
+            border: none !important;
+            background: #ffffff !important;
+            box-shadow: none !important;
+          }
+
+          /* 4. Full-page balanced Single-Page A4 Letterhead (borderless paper edges, crisp top accent) */
+          .crm-shell main .letterhead-container,
+          .crm-shell main .letterhead-container.bg-white {
+            display: flex !important;
+            flex-direction: column !important;
+            position: absolute !important;
+            left: 0 !important;
+            top: 0 !important;
+            box-sizing: border-box !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            min-height: 277mm !important;
+            max-height: 280mm !important;
+            margin: 0 !important;
+            padding: 14px 8px !important;
+            border: none !important;
+            border-top: 4px solid #1d4ed8 !important;
+            border-radius: 0 !important;
+            background: #ffffff !important;
+            background-color: #ffffff !important;
+            box-shadow: none !important;
+            overflow: hidden !important;
+            page-break-inside: avoid !important;
+            page-break-after: avoid !important;
+            break-inside: avoid !important;
+            break-after: avoid !important;
+          }
+
+          * {
+            scrollbar-width: none !important;
+          }
+          *::-webkit-scrollbar {
+            display: none !important;
+            width: 0 !important;
+            height: 0 !important;
+          }
+
+          /* Top gradient bar replaced by crisp border-top so it always prints even without Background graphics */
+          .print-accent-bar {
+            display: none !important;
+          }
+
+          /* Letterhead Header (Logo, Address & Metadata) */
+          .print-header {
+            display: flex !important;
+            flex-direction: row !important;
+            justify-content: space-between !important;
+            align-items: flex-start !important;
+            padding-bottom: 12px !important;
+            margin-bottom: 14px !important;
+            gap: 16px !important;
+            border-bottom: 1.5px solid #cbd5e1 !important;
+          }
+
+          .print-logo {
+            height: 44px !important;
+            max-width: 170px !important;
+          }
+
+          .print-company-details {
+            font-size: 10px !important;
+            line-height: 1.4 !important;
+            color: #475569 !important;
+          }
+
+          .print-quotation-badge {
+            font-size: 18px !important;
+            font-weight: 900 !important;
+            padding: 4px 14px !important;
+            letter-spacing: 0.06em !important;
+            border-radius: 6px !important;
+            background: #f8fafc !important;
+            border: 1.5px solid #cbd5e1 !important;
+            color: #0f172a !important;
+          }
+
+          .print-metadata-text {
+            font-size: 10.5px !important;
+            line-height: 1.4 !important;
+            padding-top: 6px !important;
+          }
+
+          /* Client Info & Scope Box */
+          .print-client-scope {
+            display: grid !important;
+            grid-template-columns: 1.25fr 1fr !important;
+            gap: 14px !important;
+            padding: 12px 14px !important;
+            margin-bottom: 14px !important;
+            border-radius: 6px !important;
+            background: #f8fafc !important;
+            border: 1px solid #cbd5e1 !important;
+          }
+
+          .print-client-title {
+            font-size: 9px !important;
+            letter-spacing: 0.05em !important;
+            margin-bottom: 3px !important;
+            color: #64748b !important;
+          }
+
+          .print-client-name {
+            font-size: 14px !important;
+            line-height: 1.2 !important;
+            color: #0f172a !important;
+          }
+
+          .print-client-sub {
+            font-size: 10.5px !important;
+            line-height: 1.35 !important;
+            color: #334155 !important;
+          }
+
+          .print-scope-title {
+            font-size: 12px !important;
+            line-height: 1.3 !important;
+            color: #0f172a !important;
+          }
+
+          /* Line Items Table — high-contrast borders so it works even with Background graphics unchecked */
+          .print-table-wrap {
+            margin-bottom: 14px !important;
+            border-radius: 6px !important;
+            border: 1px solid #94a3b8 !important;
+            overflow: hidden !important;
+          }
+
+          .crm-shell .letterhead-container .print-table {
+            width: 100% !important;
+            border-collapse: collapse !important;
+          }
+
+          .crm-shell .letterhead-container .print-table thead,
+          .crm-shell .letterhead-container .print-table thead tr {
+            background: #f1f5f9 !important;
+            color: #0f172a !important;
+          }
+
+          .crm-shell .letterhead-container .print-table thead th {
+            padding: 7px 8px !important;
+            font-size: 9.5px !important;
+            font-weight: 800 !important;
+            letter-spacing: 0.04em !important;
+            background: #f1f5f9 !important;
+            color: #0f172a !important;
+            border-top: 1.5px solid #0f172a !important;
+            border-bottom: 1.5px solid #0f172a !important;
+          }
+
+          .crm-shell .letterhead-container .print-table tbody td {
+            padding: 8px 8px !important;
+            font-size: 10.5px !important;
+            line-height: 1.35 !important;
+            color: #0f172a !important;
+            border-bottom: 1px solid #e2e8f0 !important;
+          }
+
+          .print-item-title {
+            font-size: 11px !important;
+            font-weight: 700 !important;
+            color: #0f172a !important;
+          }
+
+          .print-item-desc {
+            font-size: 9.5px !important;
+            line-height: 1.3 !important;
+            padding: 3px 6px !important;
+            margin-top: 3px !important;
+            background-color: #f8fafc !important;
+            border: 1px solid #e2e8f0 !important;
+            border-radius: 4px !important;
+            color: #475569 !important;
+          }
+
+          /* Totals & Summary */
+          .print-totals {
+            display: grid !important;
+            grid-template-columns: 1.25fr 1fr !important;
+            gap: 14px !important;
+            padding-bottom: 12px !important;
+            margin-bottom: 12px !important;
+            border-bottom: 1px solid #cbd5e1 !important;
+          }
+
+          .print-words-box {
+            padding: 10px 12px !important;
+            border-radius: 6px !important;
+            border: 1px solid #bfdbfe !important;
+            background: #eff6ff !important;
+          }
+
+          .print-words-label {
+            font-size: 9px !important;
+            margin-bottom: 3px !important;
+          }
+
+          .print-words-val {
+            font-size: 11px !important;
+            line-height: 1.3 !important;
+          }
+
+          .print-totals-list {
+            font-size: 10.5px !important;
+            line-height: 1.35 !important;
+          }
+
+          .print-grand-total {
+            font-size: 14px !important;
+            padding-top: 5px !important;
+            border-top: 2px solid #0f172a !important;
+          }
+
+          /* Bottom Anchor: pushes Bank/Terms + Signature + Footer cleanly to bottom of A4 sheet */
+          .print-bottom-anchor {
+            margin-top: auto !important;
+            padding-top: 10px !important;
+          }
+
+          /* Bank Details & Terms */
+          .print-bank-terms {
+            display: grid !important;
+            grid-template-columns: 1fr 1fr !important;
+            gap: 12px !important;
+            margin-bottom: 14px !important;
+          }
+
+          .print-bank-card,
+          .print-terms-card {
+            padding: 10px 12px !important;
+            border-radius: 6px !important;
+            border: 1px solid #cbd5e1 !important;
+            background: #f8fafc !important;
+            font-size: 9.5px !important;
+            line-height: 1.4 !important;
+          }
+
+          .print-card-title {
+            font-size: 9.5px !important;
+            padding-bottom: 4px !important;
+            margin-bottom: 5px !important;
+            border-bottom: 1px solid #cbd5e1 !important;
+          }
+
+          /* Signatures */
+          .print-signature {
+            display: flex !important;
+            flex-direction: row !important;
+            justify-content: space-between !important;
+            align-items: flex-end !important;
+            padding-top: 10px !important;
+            border-top: 1px solid #cbd5e1 !important;
+            font-size: 10px !important;
+          }
+
+          .print-seal-box {
+            height: 36px !important;
+            font-size: 10px !important;
+            padding: 4px 12px !important;
+          }
+
+          /* Footer */
+          .print-footer {
+            margin-top: 10px !important;
+            padding-top: 6px !important;
+            font-size: 9px !important;
+            text-align: center !important;
+            border-top: 1px solid #e2e8f0 !important;
+            color: #64748b !important;
+          }
+
+          /* Dense mode automatically triggers for 5+ line items so everything stays on 1 A4 page */
+          .crm-shell main .letterhead-container.print-dense {
+            padding: 10px 8px !important;
+          }
+          .letterhead-container.print-dense .print-header {
+            padding-bottom: 6px !important;
+            margin-bottom: 8px !important;
+          }
+          .letterhead-container.print-dense .print-logo {
+            height: 34px !important;
+          }
+          .letterhead-container.print-dense .print-client-scope {
+            padding: 6px 10px !important;
+            margin-bottom: 8px !important;
+          }
+          .crm-shell .letterhead-container.print-dense .print-table thead th {
+            padding: 4px 6px !important;
+            font-size: 8.5px !important;
+          }
+          .crm-shell .letterhead-container.print-dense .print-table tbody td {
+            padding: 4px 6px !important;
+            font-size: 9px !important;
+            line-height: 1.2 !important;
+          }
+          .letterhead-container.print-dense .print-item-title {
+            font-size: 9.5px !important;
+          }
+          .letterhead-container.print-dense .print-item-desc {
+            font-size: 8px !important;
+            padding: 1px 4px !important;
+            margin-top: 2px !important;
+          }
+          .letterhead-container.print-dense .print-totals {
+            padding-bottom: 6px !important;
+            margin-bottom: 6px !important;
+          }
+          .letterhead-container.print-dense .print-bank-terms {
+            margin-bottom: 8px !important;
+            gap: 8px !important;
+          }
+          .letterhead-container.print-dense .print-bank-card,
+          .letterhead-container.print-dense .print-terms-card {
+            padding: 6px 8px !important;
+            font-size: 8.5px !important;
           }
         }
       `}</style>
@@ -1583,7 +2048,10 @@ export function CrmQuotationsPage() {
                 Share WhatsApp
               </button>
               <button
-                onClick={() => window.print()}
+                onClick={() => {
+                  document.title = getPrintFileName(activeQuote);
+                  window.print();
+                }}
                 className="inline-flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white px-5 py-2 rounded-xl text-xs font-semibold shadow-md transition-all cursor-pointer"
               >
                 <Printer className="w-3.5 h-3.5" />
@@ -1593,23 +2061,27 @@ export function CrmQuotationsPage() {
           </div>
 
           {/* OFFICIAL LETTERHEAD CONTAINER */}
-          <div className="letterhead-container bg-white rounded-2xl border border-slate-200 shadow-xl p-8 md:p-12 text-slate-800 font-sans relative">
+          <div
+            className={`letterhead-container bg-white rounded-2xl border border-slate-200 shadow-xl p-8 md:p-12 text-slate-800 font-sans relative ${
+              activeQuote.items.length >= 5 ? 'print-dense' : ''
+            }`}
+          >
             {/* Header Top Accent Bar */}
-            <div className="h-2 bg-gradient-to-r from-blue-600 via-indigo-600 to-emerald-500 rounded-t-xl -mx-8 -mt-8 md:-mx-12 md:-mt-12 mb-8" />
+            <div className="print-accent-bar h-2 bg-gradient-to-r from-blue-600 via-indigo-600 to-emerald-500 rounded-t-xl -mx-8 -mt-8 md:-mx-12 md:-mt-12 mb-8" />
 
             {/* Letterhead Header */}
-            <div className="flex flex-col md:flex-row justify-between items-start border-b border-slate-200 pb-6 mb-6 gap-6">
+            <div className="print-header flex flex-col md:flex-row justify-between items-start border-b border-slate-200 pb-6 mb-6 gap-6">
               {/* Brand Logo & Name */}
               <div className="space-y-2">
                 <div className="flex items-center gap-3">
                   <img
                     src="/logo_black.png"
                     alt="ETaxwala"
-                    className="h-12 w-auto object-contain"
+                    className="print-logo h-12 w-auto object-contain"
                     style={{ maxWidth: '180px' }}
                   />
                 </div>
-                <p className="text-xs text-slate-500 max-w-sm leading-relaxed">
+                <p className="print-company-details text-xs text-slate-500 max-w-sm leading-relaxed">
                   Etaxwala Corporate Services Private Limited
                   <br />
                   CIN: U74999MH2021PTC361234 | GSTIN: 27AAACE1234H1Z5
@@ -1620,10 +2092,10 @@ export function CrmQuotationsPage() {
 
               {/* Quotation Metadata Box */}
               <div className="text-right space-y-1 self-stretch md:self-auto flex flex-col justify-between md:justify-start">
-                <div className="inline-block bg-slate-100 text-slate-900 font-black text-xl px-4 py-1.5 rounded-xl border border-slate-200 uppercase tracking-wider">
+                <div className="print-quotation-badge inline-block bg-slate-100 text-slate-900 font-black text-xl px-4 py-1.5 rounded-xl border border-slate-200 uppercase tracking-wider">
                   QUOTATION
                 </div>
-                <div className="pt-2 text-xs text-slate-600 space-y-1">
+                <div className="print-metadata-text pt-2 text-xs text-slate-600 space-y-1">
                   <div>
                     <span className="font-semibold text-slate-500">Quote No: </span>
                     <span className="font-bold text-slate-900">{activeQuote.quotationNo}</span>
@@ -1643,23 +2115,25 @@ export function CrmQuotationsPage() {
             </div>
 
             {/* Billed To & Subject */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 bg-slate-50/70 p-5 rounded-xl border border-slate-100 mb-6">
+            <div className="print-client-scope grid grid-cols-1 md:grid-cols-2 gap-6 bg-slate-50/70 p-5 rounded-xl border border-slate-100 mb-6">
               <div>
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-400 block mb-1">
+                <span className="print-client-title text-xs font-bold uppercase tracking-wider text-slate-400 block mb-1">
                   PREPARED FOR (CLIENT)
                 </span>
-                <div className="font-bold text-base text-slate-900">{activeQuote.customerName}</div>
+                <div className="print-client-name font-bold text-base text-slate-900">
+                  {activeQuote.customerName}
+                </div>
                 {activeQuote.companyName && (
-                  <div className="text-sm font-semibold text-slate-700">
+                  <div className="print-client-sub text-sm font-semibold text-slate-700">
                     {activeQuote.companyName}
                   </div>
                 )}
                 {activeQuote.address && (
-                  <div className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  <div className="print-client-sub text-xs text-slate-600 mt-1 leading-relaxed">
                     {activeQuote.address}
                   </div>
                 )}
-                <div className="text-xs text-slate-500 mt-1">
+                <div className="print-client-sub text-xs text-slate-500 mt-1">
                   {activeQuote.mobile && <span>Ph: +91 {activeQuote.mobile}</span>}
                   {activeQuote.email && <span className="ml-3">Email: {activeQuote.email}</span>}
                 </div>
@@ -1670,7 +2144,7 @@ export function CrmQuotationsPage() {
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-400 block mb-1">
                     SUBJECT / SCOPE
                   </span>
-                  <div className="font-semibold text-sm text-slate-800 italic">
+                  <div className="print-scope-title font-semibold text-sm text-slate-800 italic">
                     "{activeQuote.subject || 'Professional Service Proposal'}"
                   </div>
                 </div>
@@ -1682,8 +2156,8 @@ export function CrmQuotationsPage() {
             </div>
 
             {/* LINE ITEMS TABLE (WITH DESCRIPTIONS FOR ALL ITEMS) */}
-            <div className="mb-6 overflow-hidden border border-slate-200 rounded-xl">
-              <table className="w-full text-left border-collapse text-xs">
+            <div className="print-table-wrap mb-6 overflow-hidden border border-slate-200 rounded-xl">
+              <table className="print-table w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="bg-slate-900 text-white font-semibold text-[11px] uppercase tracking-wider">
                     <th className="py-3 px-3 w-12 text-center">Sr.</th>
@@ -1703,9 +2177,11 @@ export function CrmQuotationsPage() {
                           {index + 1}
                         </td>
                         <td className="py-3.5 px-4 space-y-1">
-                          <div className="font-bold text-slate-900 text-sm">{item.serviceName}</div>
+                          <div className="print-item-title font-bold text-slate-900 text-sm">
+                            {item.serviceName}
+                          </div>
                           {item.description && (
-                            <div className="text-slate-600 text-xs leading-relaxed italic bg-slate-50/50 p-2 rounded border border-slate-100/80">
+                            <div className="print-item-desc text-slate-600 text-xs leading-relaxed italic bg-slate-50/50 p-2 rounded border border-slate-100/80">
                               {item.description}
                             </div>
                           )}
@@ -1733,19 +2209,19 @@ export function CrmQuotationsPage() {
             {(() => {
               const totals = getTotals(activeQuote);
               return (
-                <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start border-b border-slate-200 pb-6 mb-6">
+                <div className="print-totals grid grid-cols-1 md:grid-cols-12 gap-6 items-start border-b border-slate-200 pb-6 mb-6">
                   {/* Amount in words */}
-                  <div className="md:col-span-7 bg-blue-50/40 p-4 rounded-xl border border-blue-100">
-                    <span className="text-[11px] font-bold text-blue-900 uppercase tracking-wider block mb-1">
+                  <div className="print-words-box md:col-span-7 bg-blue-50/40 p-4 rounded-xl border border-blue-100">
+                    <span className="print-words-label text-[11px] font-bold text-blue-900 uppercase tracking-wider block mb-1">
                       AMOUNT IN WORDS
                     </span>
-                    <div className="text-sm font-bold text-slate-800 italic">
+                    <div className="print-words-val text-sm font-bold text-slate-800 italic">
                       {numberToWords(totals.finalTotal)}
                     </div>
                   </div>
 
                   {/* Totals Breakdown */}
-                  <div className="md:col-span-5 space-y-2 text-xs">
+                  <div className="print-totals-list md:col-span-5 space-y-2 text-xs">
                     <div className="flex justify-between text-slate-600 py-1 border-b border-slate-100">
                       <span>Subtotal</span>
                       <span className="font-semibold text-slate-800">
@@ -1771,7 +2247,7 @@ export function CrmQuotationsPage() {
                       </div>
                     )}
 
-                    <div className="flex justify-between text-base font-black text-slate-900 pt-2 border-t-2 border-slate-900">
+                    <div className="print-grand-total flex justify-between text-base font-black text-slate-900 pt-2 border-t-2 border-slate-900">
                       <span>Grand Total</span>
                       <span className="text-blue-700">
                         ₹{totals.finalTotal.toLocaleString('en-IN')}
@@ -1782,74 +2258,79 @@ export function CrmQuotationsPage() {
               );
             })()}
 
-            {/* BANK DETAILS & TERMS */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8 text-xs">
-              {/* Bank Transfer Details */}
-              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200">
-                <span className="font-bold text-slate-900 uppercase tracking-wider text-[11px] block mb-2 border-b border-slate-200 pb-1">
-                  BANK ACCOUNT DETAILS FOR PAYMENT
-                </span>
-                <div className="space-y-1 text-slate-700">
-                  <div>
-                    <span className="font-semibold text-slate-500">Account Name: </span>
-                    <span className="font-bold text-slate-900">
-                      Etaxwala Corporate Services Pvt Ltd
-                    </span>
+            {/* BOTTOM ANCHOR FOR PRINT LAYOUT */}
+            <div className="print-bottom-anchor">
+              {/* BANK DETAILS & TERMS */}
+              <div className="print-bank-terms grid grid-cols-1 md:grid-cols-2 gap-6 mb-8 text-xs">
+                {/* Bank Transfer Details */}
+                <div className="print-bank-card bg-slate-50 p-4 rounded-xl border border-slate-200">
+                  <span className="print-card-title font-bold text-slate-900 uppercase tracking-wider text-[11px] block mb-2 border-b border-slate-200 pb-1">
+                    BANK ACCOUNT DETAILS FOR PAYMENT
+                  </span>
+                  <div className="space-y-1 text-slate-700">
+                    <div>
+                      <span className="font-semibold text-slate-500">Account Name: </span>
+                      <span className="font-bold text-slate-900">
+                        Etaxwala Corporate Services Pvt Ltd
+                      </span>
+                    </div>
+                    <div>
+                      <span className="font-semibold text-slate-500">Bank Name: </span>HDFC Bank Ltd
+                    </div>
+                    <div>
+                      <span className="font-semibold text-slate-500">Account No: </span>
+                      50200067891234
+                    </div>
+                    <div>
+                      <span className="font-semibold text-slate-500">IFSC Code: </span>HDFC0000123
+                    </div>
+                    <div>
+                      <span className="font-semibold text-slate-500">Branch: </span>M.G. Road
+                      Branch, Pune
+                    </div>
+                    <div>
+                      <span className="font-semibold text-slate-500">UPI ID: </span>
+                      etaxwala@hdfcbank
+                    </div>
                   </div>
-                  <div>
-                    <span className="font-semibold text-slate-500">Bank Name: </span>HDFC Bank Ltd
-                  </div>
-                  <div>
-                    <span className="font-semibold text-slate-500">Account No: </span>50200067891234
-                  </div>
-                  <div>
-                    <span className="font-semibold text-slate-500">IFSC Code: </span>HDFC0000123
-                  </div>
-                  <div>
-                    <span className="font-semibold text-slate-500">Branch: </span>M.G. Road Branch,
-                    Pune
-                  </div>
-                  <div>
-                    <span className="font-semibold text-slate-500">UPI ID: </span>etaxwala@hdfcbank
-                  </div>
+                </div>
+
+                {/* Terms & Conditions */}
+                <div className="print-terms-card bg-slate-50 p-4 rounded-xl border border-slate-200">
+                  <span className="print-card-title font-bold text-slate-900 uppercase tracking-wider text-[11px] block mb-2 border-b border-slate-200 pb-1">
+                    TERMS & CONDITIONS
+                  </span>
+                  <p className="text-slate-600 leading-relaxed whitespace-pre-line">
+                    {activeQuote.notes ||
+                      '1. Quotation is valid for 15 days from issue date.\n2. 50% advance along with order confirmation, balance on delivery.\n3. Government statutory fees subject to actual portal charges.\n4. All disputes subject to Pune jurisdiction.'}
+                  </p>
                 </div>
               </div>
 
-              {/* Terms & Conditions */}
-              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200">
-                <span className="font-bold text-slate-900 uppercase tracking-wider text-[11px] block mb-2 border-b border-slate-200 pb-1">
-                  TERMS & CONDITIONS
-                </span>
-                <p className="text-slate-600 leading-relaxed whitespace-pre-line">
-                  {activeQuote.notes ||
-                    '1. Quotation is valid for 15 days from issue date.\n2. 50% advance along with order confirmation, balance on delivery.\n3. Government statutory fees subject to actual portal charges.\n4. All disputes subject to Pune jurisdiction.'}
-                </p>
-              </div>
-            </div>
-
-            {/* SIGNATURE SECTION */}
-            <div className="flex justify-between items-end pt-6 border-t border-slate-200 text-xs">
-              <div className="text-slate-400 italic">
-                This is a computer-generated quotation statement.
-              </div>
-
-              <div className="text-right space-y-4">
-                <div className="text-slate-900 font-bold">
-                  For Etaxwala Corporate Services Pvt Ltd
+              {/* SIGNATURE SECTION */}
+              <div className="print-signature flex justify-between items-end pt-6 border-t border-slate-200 text-xs">
+                <div className="text-slate-400 italic">
+                  This is a computer-generated quotation statement.
                 </div>
-                <div className="h-12 flex items-center justify-end">
-                  <div className="px-4 py-1.5 border-2 border-dashed border-blue-300 text-blue-600 rounded-lg font-serif italic text-xs font-bold bg-blue-50/50">
-                    [ Authorized Signatory & Seal ]
+
+                <div className="text-right space-y-4">
+                  <div className="text-slate-900 font-bold">
+                    For Etaxwala Corporate Services Pvt Ltd
                   </div>
+                  <div className="h-12 flex items-center justify-end">
+                    <div className="print-seal-box px-4 py-1.5 border-2 border-dashed border-blue-300 text-blue-600 rounded-lg font-serif italic text-xs font-bold bg-blue-50/50">
+                      [ Authorized Signatory & Seal ]
+                    </div>
+                  </div>
+                  <div className="text-slate-600 font-medium">Authorized Signatory</div>
                 </div>
-                <div className="text-slate-600 font-medium">Authorized Signatory</div>
               </div>
-            </div>
 
-            {/* Bottom Footer Line */}
-            <div className="mt-8 pt-4 border-t border-slate-100 text-center text-[10px] text-slate-400">
-              Etaxwala Corporate Services Pvt Ltd | www.etaxwala.com | Support: +91 98765 43210 |
-              support@etaxwala.com
+              {/* Bottom Footer Line */}
+              <div className="print-footer mt-8 pt-4 border-t border-slate-100 text-center text-[10px] text-slate-400">
+                Etaxwala Corporate Services Pvt Ltd | www.etaxwala.com | Support: +91 98765 43210 |
+                support@etaxwala.com
+              </div>
             </div>
           </div>
         </div>

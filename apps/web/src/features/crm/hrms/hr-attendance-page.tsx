@@ -84,6 +84,7 @@ function DailySheet({ canManage, onChanged }: { canManage: boolean; onChanged: (
   const [date, setDate] = useState(todayIST());
   const [dept, setDept] = useState('');
   const [search, setSearch] = useState('');
+  const [who, setWho] = useState('');
   const [q, setQ] = useState('');
   const [data, setData] = useState<{
     rows: Row[];
@@ -170,7 +171,7 @@ function DailySheet({ canManage, onChanged }: { canManage: boolean; onChanged: (
   const fillUnmarked = () => {
     if (!data) return;
     const next = { ...edits };
-    for (const r of data.rows) {
+    for (const r of rows) {
       if (r.record || next[key(r)]?.status) continue;
       next[key(r)] = {
         status: r.suggested || (future ? '' : 'present'),
@@ -182,7 +183,7 @@ function DailySheet({ canManage, onChanged }: { canManage: boolean; onChanged: (
     }
     setEdits(next);
   };
-  const rows = useMemo(() => data?.rows || [], [data]);
+  const rows = useMemo(() => (data?.rows || []).filter((r) => !who || key(r) === who), [data, who]);
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
     for (const r of rows) {
@@ -214,6 +215,21 @@ function DailySheet({ canManage, onChanged }: { canManage: boolean; onChanged: (
               <option value="">All departments</option>
               {data?.departments.map((d) => (
                 <option key={d}>{d}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <span className="block text-[11px] font-bold text-slate-600 mb-1">Employee</span>
+            <select
+              className={inputCls + ' w-52'}
+              value={who}
+              onChange={(e) => setWho(e.target.value)}
+            >
+              <option value="">All employees</option>
+              {(data?.rows || []).map((r) => (
+                <option key={key(r)} value={key(r)}>
+                  {r.name}
+                </option>
               ))}
             </select>
           </label>
@@ -349,6 +365,11 @@ function DailySheet({ canManage, onChanged }: { canManage: boolean; onChanged: (
                                   {STATUS_META[s].label}
                                 </option>
                               ))}
+                              {e.status === 'wfh' && (
+                                <option value="wfh" disabled>
+                                  Work From Home (previous record)
+                                </option>
+                              )}
                             </select>
                             {e.status === 'half_day' && (
                               <select
@@ -442,12 +463,55 @@ interface GridRow {
   days: { date: string; status: DayStatus; derived: boolean; late: number | null }[];
   summary: MonthSummary;
 }
+interface FullReportPunch {
+  type: 'in' | 'out';
+  time: string;
+  lat: number | null;
+  lng: number | null;
+  accuracy_m: number | null;
+  address: string | null;
+  address_fallback: boolean;
+}
+interface FullReport {
+  month: string;
+  person: { name: string; employee_code: string | null; department: string | null };
+  days: {
+    date: string;
+    status: string;
+    check_in: string | null;
+    check_out: string | null;
+    punches: FullReportPunch[];
+  }[];
+}
+
+function punchPlace(p: FullReportPunch) {
+  if (p.address) return p.address;
+  if (p.lat != null && p.lng != null) return `${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}`;
+  return 'Exact location was not available';
+}
+
 function MonthlyRegister() {
   const [month, setMonth] = useState(todayIST().slice(0, 7));
   const [search, setSearch] = useState('');
+  const [who, setWho] = useState('');
   const [d, setD] = useState<{ dates: string[]; rows: GridRow[] } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<FullReport | null>(null);
+  const [reportBusy, setReportBusy] = useState(false);
   const toast = useToast();
+  const openReport = async (r: GridRow) => {
+    setReportBusy(true);
+    try {
+      const res = await api<{ data: FullReport }>('/v1/crm/hrms/attendance/report', {
+        query: { user_source: r.source, user_id: r.id, month },
+      });
+      setReport(res.data);
+    } catch (e: any) {
+      toast.err(e.message);
+    } finally {
+      setReportBusy(false);
+    }
+  };
   useEffect(() => {
     setD(null);
     const t = setTimeout(
@@ -472,6 +536,14 @@ function MonthlyRegister() {
             placeholder="Search staff"
           />
         </div>
+        <select className={inputCls + ' w-52'} value={who} onChange={(e) => setWho(e.target.value)}>
+          <option value="">All employees</option>
+          {(d?.rows || []).map((r) => (
+            <option key={key(r)} value={key(r)}>
+              {r.name}
+            </option>
+          ))}
+        </select>
         <div className="ml-auto flex items-center gap-3">
           <Legend />
           <button
@@ -520,46 +592,115 @@ function MonthlyRegister() {
                   <th className="px-2 py-2 border-b border-[#EFECE6]">Leave</th>
                   <th className="px-2 py-2 border-b border-[#EFECE6]">Absent</th>
                   <th className="px-3 py-2 border-b border-[#EFECE6]">%</th>
+                  <th className="px-3 py-2 border-b border-[#EFECE6]">Report</th>
                 </tr>
               </thead>
               <tbody>
-                {d.rows.map((r) => (
-                  <tr key={key(r)} className="border-b border-[#F3F1EC]">
-                    <td className="sticky left-0 bg-[#FCFCFA] z-10 px-3 py-1.5">
-                      <p
-                        className="font-bold text-slate-700 truncate max-w-[180px] text-[11px]"
-                        data-pii="name"
-                      >
-                        {r.name}
-                      </p>
-                      <p className="text-slate-400">{r.employee_code || '—'}</p>
-                    </td>
-                    {r.days.map((x) => (
-                      <td key={x.date} className="px-0.5 py-1 text-center">
-                        <span
-                          title={`${ddmmyyyy(x.date)} · ${STATUS_META[x.status].label}${x.late ? ` · ${x.late} min late` : ''}`}
-                          className={`inline-flex w-6 h-6 items-center justify-center rounded-md border text-[9px] font-extrabold ${STATUS_META[x.status].cls} ${x.derived && x.status !== 'unmarked' ? 'opacity-70' : ''}`}
+                {d.rows
+                  .filter((r) => !who || key(r) === who)
+                  .map((r) => (
+                    <tr key={key(r)} className="border-b border-[#F3F1EC]">
+                      <td className="sticky left-0 bg-[#FCFCFA] z-10 px-3 py-1.5">
+                        <p
+                          className="font-bold text-slate-700 truncate max-w-[180px] text-[11px]"
+                          data-pii="name"
                         >
-                          {STATUS_META[x.status].code}
-                        </span>
+                          {r.name}
+                        </p>
+                        <p className="text-slate-400">{r.employee_code || '—'}</p>
                       </td>
-                    ))}
-                    <td className="px-2 text-center font-bold text-emerald-700">
-                      {r.summary.present_days}
-                    </td>
-                    <td className="px-2 text-center text-amber-700">{r.summary.late_days}</td>
-                    <td className="px-2 text-center text-violet-700">{r.summary.counts.leave}</td>
-                    <td className="px-2 text-center text-rose-700">{r.summary.counts.absent}</td>
-                    <td className="px-3 text-center font-bold text-slate-700">
-                      {r.summary.attendance_rate ?? '—'}
-                    </td>
-                  </tr>
-                ))}
+                      {r.days.map((x) => (
+                        <td key={x.date} className="px-0.5 py-1 text-center">
+                          <span
+                            title={`${ddmmyyyy(x.date)} · ${STATUS_META[x.status].label}${x.late ? ` · ${x.late} min late` : ''}`}
+                            className={`inline-flex w-6 h-6 items-center justify-center rounded-md border text-[9px] font-extrabold ${STATUS_META[x.status].cls} ${x.derived && x.status !== 'unmarked' ? 'opacity-70' : ''}`}
+                          >
+                            {STATUS_META[x.status].code}
+                          </span>
+                        </td>
+                      ))}
+                      <td className="px-2 text-center font-bold text-emerald-700">
+                        {r.summary.present_days}
+                      </td>
+                      <td className="px-2 text-center text-amber-700">{r.summary.late_days}</td>
+                      <td className="px-2 text-center text-violet-700">{r.summary.counts.leave}</td>
+                      <td className="px-2 text-center text-rose-700">{r.summary.counts.absent}</td>
+                      <td className="px-3 text-center font-bold text-slate-700">
+                        {r.summary.attendance_rate ?? '—'}
+                      </td>
+                      <td className="px-3 py-1">
+                        <button
+                          type="button"
+                          className="text-[10px] font-bold text-[#1E3A8A] underline"
+                          disabled={reportBusy}
+                          onClick={() => openReport(r)}
+                        >
+                          Full report
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
               </tbody>
             </table>
           </div>
         )}
       </Card>
+      {report && (
+        <div className="fixed inset-0 z-40 bg-slate-900/40 flex items-start justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-3xl my-8">
+            <div className="flex items-start justify-between gap-3 px-4 py-3 border-b">
+              <div>
+                <h2 className="text-sm font-extrabold text-[#1E3A8A]">Full report</h2>
+                <p className="text-xs text-slate-500">
+                  {report.person.name}
+                  {report.person.employee_code ? ` · ${report.person.employee_code}` : ''}
+                  {report.person.department ? ` · ${report.person.department}` : ''}
+                  {` · ${report.month}`}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="text-xs font-semibold text-slate-500"
+                onClick={() => setReport(null)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="p-4 space-y-3 max-h-[70vh] overflow-y-auto">
+              {report.days
+                .filter((day) => day.punches.length || day.check_in || day.status !== 'unmarked')
+                .map((day) => (
+                  <div key={day.date} className="border border-slate-100 rounded-xl p-3">
+                    <p className="text-xs font-bold text-slate-700">
+                      {ddmmyyyy(day.date)} · {day.status}
+                      {day.check_in ? ` · in ${day.check_in}` : ''}
+                      {day.check_out ? ` · out ${day.check_out}` : ''}
+                    </p>
+                    {day.punches.length ? (
+                      <ul className="mt-2 space-y-1 text-xs text-slate-600">
+                        {day.punches.map((p, i) => (
+                          <li key={`${day.date}-${p.type}-${i}`}>
+                            {p.type === 'in' ? 'Check in' : 'Check out'} {p.time}
+                            {' · '}
+                            {punchPlace(p)}
+                            {p.lat != null && p.lng != null
+                              ? ` · ${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}`
+                              : ''}
+                            {p.accuracy_m != null ? ` · ±${Math.round(p.accuracy_m)} m` : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="mt-1 text-xs text-slate-400">
+                        No GPS punch saved for this day.
+                      </p>
+                    )}
+                  </div>
+                ))}
+            </div>
+          </div>
+        </div>
+      )}
       {toast.node}
     </div>
   );

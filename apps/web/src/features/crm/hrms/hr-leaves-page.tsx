@@ -5,6 +5,7 @@ import { api, ddmmyyyy, fmtIST, LeaveRequest, LEAVE_LABEL } from './hrms-api';
 import { Avatar, Card, Empty, inputCls, labelCls, Notice, PageHeader, useToast } from './hrms-ui';
 import { LeaveStatus } from './my-profile-page';
 import { CrmModal } from '@/components/ui/crm-modal';
+import HrLeaveQuotas from './hr-leave-quotas';
 
 type St = 'pending' | 'approved' | 'rejected' | 'cancelled' | '';
 
@@ -66,8 +67,9 @@ export default function HrLeavesPage() {
       <PageHeader
         icon={<Plane className="w-5 h-5" />}
         title="Leave Approvals"
-        subtitle="Staff apply from My Profile. Approving marks the days as leave on the attendance sheet."
+        subtitle="Staff apply from the employee workspace. Approving marks the days on the attendance sheet and notifies them in the app."
       />
+      <HrLeaveQuotas />
       {d && !d.tables_ready && (
         <Notice>The HR tables are not added yet — leave requests are switched off.</Notice>
       )}

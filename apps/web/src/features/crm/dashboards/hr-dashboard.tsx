@@ -62,6 +62,10 @@ export default function HrDashboard() {
     offered: 0,
     rejected: 0,
   });
+  const [staffList, setStaffList] = useState<any[]>([]);
+  const [boardRows, setBoardRows] = useState<any[]>([]);
+  const [accountsSummary, setAccountsSummary] = useState<any>(null);
+  const [collections, setCollections] = useState<any[]>([]);
 
   const fetchApplicants = async () => {
     try {
@@ -83,6 +87,36 @@ export default function HrDashboard() {
 
   useEffect(() => {
     fetchApplicants();
+  }, [staffToken]);
+
+  useEffect(() => {
+    const headers: Record<string, string> = staffToken
+      ? { Authorization: `Bearer ${staffToken}` }
+      : {};
+    fetch(`${API_BASE}/v1/crm/hrms/employees`, { headers })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.success && Array.isArray(d.data)) setStaffList(d.data);
+      })
+      .catch(() => {});
+    fetch(`${API_BASE}/v1/crm/hrms/attendance/board`, { headers })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.success && Array.isArray(d.data?.rows)) setBoardRows(d.data.rows);
+      })
+      .catch(() => {});
+    fetch(`${API_BASE}/v1/crm/accounts/summary`, { headers })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.success) setAccountsSummary(d.data);
+      })
+      .catch(() => {});
+    fetch(`${API_BASE}/v1/crm/accounts/collections?limit=10`, { headers })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.success && Array.isArray(d.data)) setCollections(d.data);
+      })
+      .catch(() => {});
   }, [staffToken]);
 
   const handleUpdateStatus = async (
@@ -144,6 +178,30 @@ export default function HrDashboard() {
       app.phone.includes(q);
     return matchesStatus && matchesSearch;
   });
+
+  const inr = (n?: number | null) =>
+    '₹' + (Number(n) || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 });
+
+  const headcount = staffList.length;
+  const boardByWho = new Map(boardRows.map((r) => [`${r.source}:${r.id}`, r.state]));
+  const presentCount = boardRows.filter((r) => r.state === 'present').length;
+  const checkedOutCount = boardRows.filter((r) => r.state === 'checked_out').length;
+  const attendancePct =
+    headcount > 0 ? Math.round(((presentCount + checkedOutCount) / headcount) * 1000) / 10 : 0;
+  const onlineNow = staffList.filter((s) => s.is_online).length;
+
+  const deptMap = new Map<string, { staff: number; present: number }>();
+  staffList.forEach((s) => {
+    const dept = s.department || 'Other';
+    const cur = deptMap.get(dept) || { staff: 0, present: 0 };
+    cur.staff += 1;
+    const st = boardByWho.get(`${s.source}:${s.id}`);
+    if (st === 'present' || st === 'checked_out') cur.present += 1;
+    deptMap.set(dept, cur);
+  });
+  const deptBreakdown = Array.from(deptMap.entries())
+    .map(([name, v]) => ({ name, ...v }))
+    .sort((a, b) => b.staff - a.staff);
 
   const getStatusBadge = (status: Applicant['status']) => {
     switch (status) {
@@ -224,7 +282,7 @@ export default function HrDashboard() {
             className="px-3.5 py-2 rounded-lg transition-all flex items-center gap-1.5 btn-multicolor"
           >
             <Users className="w-3.5 h-3.5" />
-            Workforce (218)
+            Workforce ({headcount})
           </button>
           <button
             onClick={() => setActiveTab('accounts')}
@@ -417,8 +475,12 @@ export default function HrDashboard() {
                 <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">
                   Total Headcount
                 </p>
-                <p className="text-3xl font-display font-extrabold text-brand-navy mt-1">218</p>
-                <p className="text-xs text-slate-400 mt-1">Across 6 operational divisions</p>
+                <p className="text-3xl font-display font-extrabold text-brand-navy mt-1">
+                  {headcount}
+                </p>
+                <p className="text-xs text-slate-400 mt-1">
+                  {deptBreakdown.length} departments (excl. franchise partners)
+                </p>
               </div>
               <div className="w-12 h-12 rounded-xl bg-blue-50 text-[#0084D1] flex items-center justify-center font-black">
                 <Users className="w-6 h-6" />
@@ -430,8 +492,12 @@ export default function HrDashboard() {
                 <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">
                   Attendance Today
                 </p>
-                <p className="text-3xl font-display font-extrabold text-emerald-600 mt-1">95.8%</p>
-                <p className="text-xs text-slate-400 mt-1">209 active staff clocked in</p>
+                <p className="text-3xl font-display font-extrabold text-emerald-600 mt-1">
+                  {attendancePct}%
+                </p>
+                <p className="text-xs text-slate-400 mt-1">
+                  {presentCount} present · {checkedOutCount} checked out
+                </p>
               </div>
               <div className="w-12 h-12 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center font-black">
                 <UserCheck className="w-6 h-6" />
@@ -441,10 +507,12 @@ export default function HrDashboard() {
             <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between">
               <div>
                 <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">
-                  Desktrack Productivity
+                  Online Right Now
                 </p>
-                <p className="text-3xl font-display font-extrabold text-purple-600 mt-1">8.4 hrs</p>
-                <p className="text-xs text-slate-400 mt-1">Avg productive screen time</p>
+                <p className="text-3xl font-display font-extrabold text-purple-600 mt-1">
+                  {onlineNow}
+                </p>
+                <p className="text-xs text-slate-400 mt-1">Staff currently online</p>
               </div>
               <div className="w-12 h-12 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center font-black">
                 <Clock className="w-6 h-6" />
@@ -454,63 +522,33 @@ export default function HrDashboard() {
 
           <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
             <h3 className="font-display font-bold text-base text-slate-800 mb-4">
-              Departmental Roster & Capacity Breakdown
+              Departmental Headcount & Today's Attendance
             </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {[
-                {
-                  name: 'Audit & Tax (Chartered Accountants)',
-                  staff: 46,
-                  present: 45,
-                  head: 'CA Sunil Sharma',
-                },
-                {
-                  name: 'Corporate Sales & Business Dev',
-                  staff: 68,
-                  present: 65,
-                  head: 'Rajesh Verma',
-                },
-                {
-                  name: 'Operations & ROC Filings',
-                  staff: 54,
-                  present: 52,
-                  head: 'Meera Deshpande',
-                },
-                {
-                  name: 'IT & Software Engineering',
-                  staff: 18,
-                  present: 18,
-                  head: 'Lead Architect',
-                },
-                {
-                  name: 'Marketing, Social & Media Hub',
-                  staff: 12,
-                  present: 11,
-                  head: 'Aishwarya Kadam',
-                },
-                {
-                  name: 'HR, Payroll & Accounts Desk',
-                  staff: 20,
-                  present: 18,
-                  head: 'HR Team Lead',
-                },
-              ].map((dept, i) => (
-                <div
-                  key={i}
-                  className="p-4 rounded-xl border border-slate-100 bg-slate-50/60 hover:bg-slate-50 transition-colors"
-                >
-                  <div className="flex items-center justify-between">
-                    <p className="font-bold text-sm text-slate-800">{dept.name}</p>
-                    <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-md">
-                      {dept.present}/{dept.staff}
-                    </span>
+            {deptBreakdown.length === 0 ? (
+              <p className="text-xs text-slate-400 py-6 text-center">No staff records found.</p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {deptBreakdown.map((dept) => (
+                  <div
+                    key={dept.name}
+                    className="p-4 rounded-xl border border-slate-100 bg-slate-50/60 hover:bg-slate-50 transition-colors"
+                  >
+                    <div className="flex items-center justify-between">
+                      <p className="font-bold text-sm text-slate-800">{dept.name}</p>
+                      <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-md">
+                        {dept.present}/{dept.staff}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-2">
+                      {dept.staff} staff ·{' '}
+                      <span className="text-slate-600 font-semibold">
+                        {dept.present} marked today
+                      </span>
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-400 mt-2">
-                    Team Lead: <span className="text-slate-600 font-semibold">{dept.head}</span>
-                  </p>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -520,80 +558,78 @@ export default function HrDashboard() {
         <div className="space-y-6">
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
             <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-              <p className="text-xs font-bold text-slate-500 uppercase">Monthly Payroll</p>
+              <p className="text-xs font-bold text-slate-500 uppercase">Collections This Month</p>
               <p className="text-2xl font-display font-extrabold text-brand-navy mt-1">
-                ₹54,80,000
+                {inr(accountsSummary?.collections_this_month)}
               </p>
-              <p className="text-xs text-emerald-600 font-semibold mt-1">₹51.2L disbursed on 1st</p>
+              <p className="text-xs text-emerald-600 font-semibold mt-1">
+                {accountsSummary?.payments_this_month ?? 0} payments received
+              </p>
             </div>
             <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-              <p className="text-xs font-bold text-slate-500 uppercase">Sales Commissions</p>
-              <p className="text-2xl font-display font-extrabold text-amber-600 mt-1">₹2,10,000</p>
-              <p className="text-xs text-slate-400 mt-1">Based on closed Won deals</p>
+              <p className="text-xs font-bold text-slate-500 uppercase">Outstanding Dues</p>
+              <p className="text-2xl font-display font-extrabold text-amber-600 mt-1">
+                {inr(accountsSummary?.outstanding_dues)}
+              </p>
+              <p className="text-xs text-slate-400 mt-1">
+                {accountsSummary?.pending_orders ?? 0} orders pending
+              </p>
             </div>
             <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-              <p className="text-xs font-bold text-slate-500 uppercase">Franchise Payouts</p>
-              <p className="text-2xl font-display font-extrabold text-purple-600 mt-1">₹1,50,000</p>
-              <p className="text-xs text-slate-400 mt-1">12 branches payout scheduled</p>
+              <p className="text-xs font-bold text-slate-500 uppercase">Total Collected</p>
+              <p className="text-2xl font-display font-extrabold text-purple-600 mt-1">
+                {inr(accountsSummary?.total_collected)}
+              </p>
+              <p className="text-xs text-slate-400 mt-1">
+                {accountsSummary?.paid_orders ?? 0} paid orders
+              </p>
             </div>
             <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-              <p className="text-xs font-bold text-slate-500 uppercase">Receivables Pending</p>
-              <p className="text-2xl font-display font-extrabold text-rose-600 mt-1">₹14,25,000</p>
-              <p className="text-xs text-slate-400 mt-1">11 overdue client invoices</p>
+              <p className="text-xs font-bold text-slate-500 uppercase">Pending Order Value</p>
+              <p className="text-2xl font-display font-extrabold text-rose-600 mt-1">
+                {inr(accountsSummary?.total_pending)}
+              </p>
+              <p className="text-xs text-slate-400 mt-1">Unpaid order amount</p>
             </div>
           </div>
 
           <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-display font-bold text-base text-slate-800">
-                Recent Billing & Commission Disbursement Queue
+                Recent Dues Collections
               </h3>
-              <span className="badge badge-navy">Accounts Receivable</span>
+              <Link to="/crm/accounts" className="text-xs font-bold text-[#0084D1] hover:underline">
+                View full ledger →
+              </Link>
             </div>
             <div className="space-y-3">
-              {[
-                {
-                  client: 'M/s Phoenix Auto Components',
-                  inv: 'INV-2026-881',
-                  amount: '₹48,000',
-                  service: 'Annual ROC Compliance & Tax Audit',
-                  status: 'Paid via Razorpay',
-                },
-                {
-                  client: 'Apex Biotech Innovations LLP',
-                  inv: 'INV-2026-882',
-                  amount: '₹22,500',
-                  service: 'GST Notice Response Section 73',
-                  status: 'Pending Approval',
-                },
-                {
-                  client: 'Zenith Logistics Hub',
-                  inv: 'INV-2026-883',
-                  amount: '₹65,000',
-                  service: 'Custom SaaS Fleet Module (Advance 50%)',
-                  status: 'Paid via RTGS',
-                },
-              ].map((inv, i) => (
+              {collections.length === 0 && (
+                <p className="text-xs text-slate-400 py-6 text-center">No collections found.</p>
+              )}
+              {collections.map((r) => (
                 <div
-                  key={i}
+                  key={r.id}
                   className="flex items-center justify-between p-3.5 rounded-xl border border-slate-100 hover:bg-slate-50 transition-colors text-xs"
                 >
                   <div>
-                    <p className="font-bold text-slate-800">{inv.client}</p>
+                    <p className="font-bold text-slate-800">
+                      {r.customer_name || r.company_name || '—'}
+                    </p>
                     <p className="text-slate-400 text-[11px]">
-                      {inv.inv} • {inv.service}
+                      {r.service_name || (r.order_id ? `Order #${r.order_id}` : `DUES-${r.id}`)} ·{' '}
+                      {r.date ? new Date(r.date).toLocaleDateString('en-IN') : ''}
                     </p>
                   </div>
                   <div className="text-right">
-                    <p className="font-extrabold text-slate-800 text-sm">{inv.amount}</p>
+                    <p className="font-extrabold text-slate-800 text-sm">{inr(r.paid_amount)}</p>
                     <span
                       className={`inline-block text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                        inv.status.includes('Paid')
+                        Number(r.is_approve) === 1
                           ? 'bg-emerald-50 text-emerald-700'
                           : 'bg-amber-50 text-amber-700'
                       }`}
                     >
-                      {inv.status}
+                      {Number(r.is_approve) === 1 ? 'Approved' : 'Pending'}
                     </span>
                   </div>
                 </div>

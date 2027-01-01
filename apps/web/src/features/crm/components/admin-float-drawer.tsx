@@ -36,7 +36,9 @@ export const AdminFloatDrawer: React.FC<AdminFloatDrawerProps> = ({
   const [requests, setRequests] = useState<DisbursementRequest[]>([]);
   const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState<'requests' | 'topups'>('requests');
-  const [filterStatus, setFilterStatus] = useState<'ALL' | 'PENDING' | 'PAID' | 'REJECTED'>('ALL');
+  const [filterStatus, setFilterStatus] = useState<
+    'ALL' | 'PENDING' | 'ACCEPTED' | 'PAID' | 'REJECTED'
+  >('ALL');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Top Up Modal State
@@ -335,7 +337,7 @@ export const AdminFloatDrawer: React.FC<AdminFloatDrawerProps> = ({
 
           {activeTab === 'requests' && (
             <div className="flex items-center gap-1.5">
-              {(['ALL', 'PENDING', 'PAID', 'REJECTED'] as const).map((s) => (
+              {(['ALL', 'PENDING', 'ACCEPTED', 'PAID', 'REJECTED'] as const).map((s) => (
                 <button
                   key={s}
                   onClick={() => setFilterStatus(s)}
@@ -380,6 +382,7 @@ export const AdminFloatDrawer: React.FC<AdminFloatDrawerProps> = ({
                 filteredRequests.map((r) => {
                   const isPaid = r.status === 'PAID';
                   const isRejected = r.status === 'REJECTED';
+                  const isAccepted = r.status === 'ACCEPTED';
 
                   return (
                     <div
@@ -397,7 +400,9 @@ export const AdminFloatDrawer: React.FC<AdminFloatDrawerProps> = ({
                                 ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                 : isRejected
                                   ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                  : 'bg-amber-50 text-amber-700 border-amber-200'
+                                  : isAccepted
+                                    ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                    : 'bg-amber-50 text-amber-700 border-amber-200'
                             }`}
                           >
                             {r.status}
@@ -445,6 +450,11 @@ export const AdminFloatDrawer: React.FC<AdminFloatDrawerProps> = ({
                               UPI: <b>{r.upiId}</b>
                             </span>
                           )}
+                          {r.payeePhone && (
+                            <span className="font-mono text-slate-600">
+                              Phone: <b>{r.payeePhone}</b>
+                            </span>
+                          )}
                           {r.qrCodeUrl && (
                             <a
                               href={`${API_BASE}${r.qrCodeUrl}`}
@@ -457,15 +467,22 @@ export const AdminFloatDrawer: React.FC<AdminFloatDrawerProps> = ({
                           )}
                         </div>
 
-                        {isPaid && r.paymentProofUrl && (
-                          <button
-                            type="button"
-                            onClick={() => setPreviewProofUrl(`${API_BASE}${r.paymentProofUrl}`)}
-                            className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-bold flex items-center gap-1 border border-emerald-200"
-                          >
-                            <Eye className="w-3 h-3" /> View Paid Proof Receipt
-                          </button>
-                        )}
+                        <div className="flex items-center gap-2">
+                          {r.utrNumber && (
+                            <span className="font-mono text-slate-600">
+                              UTR: <b>{r.utrNumber}</b>
+                            </span>
+                          )}
+                          {isPaid && r.paymentProofUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewProofUrl(`${API_BASE}${r.paymentProofUrl}`)}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-bold flex items-center gap-1 border border-emerald-200"
+                            >
+                              <Eye className="w-3 h-3" /> View Paid Proof Receipt
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );

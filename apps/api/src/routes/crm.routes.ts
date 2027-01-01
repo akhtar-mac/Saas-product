@@ -1,8 +1,13 @@
+import bcrypt from 'bcrypt';
 import { Router, type Request } from 'express';
 import { prisma } from '../config/db.js';
 import { validateBody } from '../middleware/validate.middleware.js';
 import { verifyJWT } from '../middleware/auth.middleware.js';
-import { hasColumn } from '../rbac/schema-features.js';
+import { hasColumn, hasTable } from '../rbac/schema-features.js';
+import { ROLE_BY_ID } from '../rbac/catalog.js';
+import { invalidateAccess } from '../rbac/rbac.service.js';
+import { actorFromRequest, redactLastLogin } from '../rbac/last-login-policy.js';
+import { reqHas } from '../rbac/route-guard.js';
 import { CreateLeadSchema, UpdateTaskStatusSchema } from '../schemas/crm.schema.js';
 import multer from 'multer';
 import path from 'path';
@@ -18,6 +23,8 @@ import {
 } from '../utils/emi-uploads.js';
 import { overview as hrmsOverview } from '../hrms/hrms-service.js';
 import { attendanceFor as hrmsAttendanceFor } from '../hrms/hrms-data.js';
+import { isHiddenStaff } from '../config/hidden-staff.js';
+import { TASK_ASSIGNEE_NAME_SQL, TASK_ASSIGNEE_SEARCH_SQL } from '../utils/task-assignee-name.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -38,6 +45,7 @@ const storage = multer.diskStorage({
 });
 
 const uploadSingle = multer({ storage }).single('customer_docs');
+const uploadPaymentScreenshot = multer({ storage }).single('payment_screenshot');
 
 const router = Router();
 
@@ -54,6 +62,87 @@ function serializeBigInt(obj: any): any {
 }
 
 const EMPTY_DATE_RE = /^(na|n\/a|null|undefined|not required|-|—|\s*)$/i;
+
+// ─── Operation task generation (shared by add-offline & add-order) ──────────
+// Mirrors the old Laravel OMController rules: every service gets a main task,
+// most get a "Customer Support" task, and certain categories get extra subtasks
+// (Company Incorporation → 7 forms, DSC → 1).
+const NO_CUSTOMER_SUPPORT_TASK_SERVICE_IDS = [22, 23, 33, 61, 62, 64, 65, 66, 67, 68, 69, 70, 72];
+const SINGLE_TASK_SERVICE_IDS = [
+  106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
+  125, 126, 127, 128, 129, 130, 229, 230, 236, 255, 265, 284,
+];
+const COMPANY_INC_TASKS = [
+  'Form INC 20A',
+  'Form ADT 1',
+  'Balance Sheet Preparation',
+  'ITR Filing',
+  'DIN KYC',
+  'Form AOC 4',
+  'Form MGT 7A',
+];
+
+interface ServiceForTasks {
+  service_id: number;
+  service_name: string;
+  category_id: number;
+}
+
+async function createServiceOperationTasks(opts: {
+  custId: number;
+  orderId: number;
+  staffUserId: number;
+  services: ServiceForTasks[];
+  subCustomerName?: string | null;
+  startTaskId: number;
+}): Promise<{ created: number; nextTaskId: number }> {
+  const { custId, orderId, staffUserId, services, subCustomerName, startTaskId } = opts;
+  let currentTaskId = startTaskId;
+  let created = 0;
+  const mk = (task_name: string, service_id: number) =>
+    prisma.operation_tasks.create({
+      data: {
+        task_id: currentTaskId++,
+        cust_id: custId,
+        service_id,
+        order_id: orderId,
+        sub_customer_name: subCustomerName || null,
+        task_name,
+        added_by: staffUserId,
+        is_assign: 0,
+        is_return: 0,
+        original_task_status: 1,
+        assign_date: new Date(),
+        created_at: new Date(),
+        updated_at: new Date(),
+      },
+    });
+
+  for (const serv of services) {
+    const sid = serv.service_id;
+    // Main service task (always)
+    await mk(serv.service_name, sid);
+    created++;
+    // Customer Support task (unless service is excluded)
+    if (!NO_CUSTOMER_SUPPORT_TASK_SERVICE_IDS.includes(sid)) {
+      await mk('Customer Support', sid);
+      created++;
+    }
+    // Single-task services get no category extras (old OMController rule)
+    if (SINGLE_TASK_SERVICE_IDS.includes(sid)) continue;
+    // Category-specific extra tasks
+    if (serv.category_id === 4) {
+      for (const tName of COMPANY_INC_TASKS) {
+        await mk(tName, sid);
+        created++;
+      }
+    } else if (serv.category_id === 1) {
+      await mk('DSC Application', sid);
+      created++;
+    }
+  }
+  return { created, nextTaskId: currentTaskId };
+}
 const MONTH_INDEX: Record<string, number> = {
   jan: 1,
   feb: 2,
@@ -138,6 +227,11 @@ router.get('/stats', async (req, res) => {
       totalServices,
       totalAppointments,
       recentSales,
+      activeStaffCount,
+      onlineNowCount,
+      franchisePartnersCount,
+      leadsByBrand,
+      dbTablesCount,
     ] = await Promise.all([
       Promise.resolve()
         .then(() => (prisma as any).leads.count())
@@ -166,6 +260,59 @@ router.get('/stats', async (req, res) => {
       Promise.resolve()
         .then(() => (prisma as any).sales.findMany({ take: 100, select: { amount: true } }))
         .catch(() => []),
+      // Real headcount: staff = users (excl. franchise partners user_type 8)
+      // + staff_users rows whose email is not shadowed by a users row.
+      Promise.resolve()
+        .then(() =>
+          prisma.$queryRawUnsafe<{ c: bigint }[]>(
+            `SELECT (SELECT COUNT(*) FROM users WHERE status = 1 AND user_type <> 8)
+                  + (SELECT COUNT(*) FROM staff_users s
+                     WHERE s.is_active = 1
+                       AND NOT EXISTS (SELECT 1 FROM users u WHERE LOWER(u.email) = LOWER(s.email))) AS c`
+          )
+        )
+        .then((r) => Number(r[0]?.c || 0))
+        .catch(() => null),
+      Promise.resolve()
+        .then(() =>
+          prisma.$queryRawUnsafe<{ c: bigint }[]>(
+            `SELECT (SELECT COUNT(*) FROM users WHERE status = 1 AND is_online = 1 AND user_type <> 8)
+                  + (SELECT COUNT(*) FROM staff_users s
+                     WHERE s.is_active = 1 AND s.is_online = 1
+                       AND NOT EXISTS (SELECT 1 FROM users u WHERE LOWER(u.email) = LOWER(s.email))) AS c`
+          )
+        )
+        .then((r) => Number(r[0]?.c || 0))
+        .catch(() => null),
+      Promise.resolve()
+        .then(() =>
+          prisma.$queryRawUnsafe<{ c: bigint }[]>(
+            `SELECT COUNT(*) AS c FROM users WHERE user_type = 8`
+          )
+        )
+        .then((r) => Number(r[0]?.c || 0))
+        .catch(() => null),
+      Promise.resolve()
+        .then(() =>
+          prisma.$queryRawUnsafe<{ t: string; c: bigint }[]>(
+            `SELECT 'etaxwala' AS t, COUNT(*) AS c FROM leads
+             UNION ALL SELECT 'sahakar', COUNT(*) FROM leads_sahakarsamridhi
+             UNION ALL SELECT 'udyami', COUNT(*) FROM leads_udyamikisan`
+          )
+        )
+        .then(
+          (rows) =>
+            Object.fromEntries(rows.map((r) => [r.t, Number(r.c || 0)])) as Record<string, number>
+        )
+        .catch(() => null),
+      Promise.resolve()
+        .then(() =>
+          prisma.$queryRawUnsafe<{ c: bigint }[]>(
+            `SELECT COUNT(*) AS c FROM information_schema.tables WHERE table_schema = DATABASE()`
+          )
+        )
+        .then((r) => Number(r[0]?.c || 0))
+        .catch(() => null),
     ]);
 
     const monthlyRevenue =
@@ -184,13 +331,168 @@ router.get('/stats', async (req, res) => {
         totalServices,
         totalAppointments,
         monthlyRevenue,
-        slaCompliance: 96.4,
-        activeStaff: 32,
+        activeStaff: activeStaffCount ?? 0,
+        onlineNow: onlineNowCount ?? 0,
+        franchisePartners: franchisePartnersCount ?? 0,
+        leadsByBrand: leadsByBrand ?? null,
+        dbTables: dbTablesCount ?? 0,
       },
     });
   } catch (error) {
     console.error('Error fetching CRM stats:', error);
     res.status(500).json({ success: false, error: 'Database query failed' });
+  }
+});
+
+// Real analytics feed for the super-admin dashboard charts
+router.get('/analytics', async (req, res) => {
+  try {
+    // 1. Weekly lead inflow for the last 8 weeks, per brand table
+    const brandTables = [
+      { key: 'etaxwala', table: 'leads', label: 'ETaxwala' },
+      { key: 'sahakar', table: 'leads_sahakarsamridhi', label: 'Sahakar' },
+      { key: 'udyami', table: 'leads_udyamikisan', label: 'Udyami' },
+    ];
+    const weekBuckets: { label: string; start: Date }[] = [];
+    {
+      const now = new Date();
+      const dow = (now.getDay() + 6) % 7; // Monday = 0
+      const thisMonday = new Date(now);
+      thisMonday.setDate(now.getDate() - dow);
+      thisMonday.setHours(0, 0, 0, 0);
+      for (let i = 7; i >= 0; i--) {
+        const d = new Date(thisMonday);
+        d.setDate(thisMonday.getDate() - i * 7);
+        const end = new Date(d);
+        end.setDate(d.getDate() + 6);
+        const fmt = (x: Date) => x.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+        weekBuckets.push({
+          label: i === 0 ? 'This Week' : `Wk ${fmt(d)} – ${fmt(end)}`,
+          start: d,
+        });
+      }
+    }
+    const leadTrend: any[] = weekBuckets.map((w) => ({
+      week: w.label,
+    }));
+    const brandCounts: Record<string, number> = { etaxwala: 0, sahakar: 0, udyami: 0 };
+    for (const b of brandTables) {
+      const rows: any[] = await (
+        prisma.$queryRawUnsafe(
+          `SELECT created_at FROM \`${b.table}\` WHERE created_at >= DATE_SUB(NOW(), INTERVAL 56 DAY)`
+        ) as Promise<any[]>
+      ).catch(() => [] as any[]);
+      for (const r of rows) {
+        const d = new Date(r.created_at);
+        const time = d.getTime();
+        for (let wi = 0; wi < weekBuckets.length; wi++) {
+          const start = weekBuckets[wi].start.getTime();
+          const end =
+            wi === weekBuckets.length - 1
+              ? Date.now() + 86400000
+              : weekBuckets[wi + 1].start.getTime();
+          if (time >= start && time < end) {
+            (leadTrend[wi] as any)[b.key] = ((leadTrend[wi] as any)[b.key] || 0) + 1;
+            break;
+          }
+        }
+      }
+      const totalRow: any[] = await (
+        prisma.$queryRawUnsafe(`SELECT COUNT(*) AS c FROM \`${b.table}\``) as Promise<any[]>
+      ).catch(() => [{ c: 0 }] as any[]);
+      brandCounts[b.key] = Number(totalRow[0]?.c || 0);
+    }
+    // ensure every brand key exists on every row
+    for (const row of leadTrend) {
+      for (const b of brandTables) if (row[b.key] === undefined) row[b.key] = 0;
+    }
+
+    // 2. Task status distribution (operations funnel)
+    const taskRows: any[] = await (
+      prisma.$queryRawUnsafe(
+        `SELECT COALESCE(original_task_status,1) AS s, COUNT(*) AS c FROM operation_tasks GROUP BY s`
+      ) as Promise<any[]>
+    ).catch(() => [] as any[]);
+    const taskStatus: Record<number, number> = {};
+    for (const r of taskRows) taskStatus[Number(r.s)] = Number(r.c);
+
+    // 3. This-week sales velocity: calls / quotations / orders per weekday
+    const weekStart = new Date();
+    weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
+    weekStart.setHours(0, 0, 0, 0);
+    const dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const salesVelocity = dayNames.map((day, i) => {
+      const ds = new Date(weekStart);
+      ds.setDate(weekStart.getDate() + i);
+      const de = new Date(ds);
+      de.setDate(ds.getDate() + 1);
+      return { day, ds, de, calls: 0, quotations: 0, payments: 0 };
+    });
+    const bucketize = (
+      rows: any[],
+      dateField: string,
+      key: 'calls' | 'quotations' | 'payments'
+    ) => {
+      for (const r of rows) {
+        const t = new Date(r[dateField]).getTime();
+        const b = salesVelocity.find((x) => t >= x.ds.getTime() && t < x.de.getTime());
+        if (b) b[key] += 1;
+      }
+    };
+    const [callRows, quoRows, orderRows]: any[][] = await Promise.all([
+      (
+        prisma.$queryRawUnsafe(
+          `SELECT call_date AS d FROM call_history WHERE call_date >= ?`,
+          weekStart
+        ) as Promise<any[]>
+      ).catch(() => [] as any[]),
+      (
+        prisma.$queryRawUnsafe(
+          `SELECT created_at AS d FROM quotations WHERE created_at >= ?`,
+          weekStart
+        ) as Promise<any[]>
+      ).catch(() => [] as any[]),
+      (
+        prisma.$queryRawUnsafe(
+          `SELECT order_date AS d FROM orders WHERE order_date >= ?`,
+          weekStart
+        ) as Promise<any[]>
+      ).catch(() => [] as any[]),
+    ]);
+    bucketize(
+      callRows.map((r: any) => ({ d: r.d })),
+      'd',
+      'calls'
+    );
+    bucketize(
+      quoRows.map((r: any) => ({ d: r.d })),
+      'd',
+      'quotations'
+    );
+    bucketize(
+      orderRows.map((r: any) => ({ d: r.d })),
+      'd',
+      'payments'
+    );
+    const velocity = salesVelocity.map(({ day, calls, quotations, payments }) => ({
+      day,
+      'Calls Logged': calls,
+      'Quotations Sent': quotations,
+      Payments: payments,
+    }));
+
+    res.json({
+      success: true,
+      data: {
+        leadTrend,
+        brandLeads: brandCounts,
+        taskStatus,
+        salesVelocity: velocity,
+      },
+    });
+  } catch (error) {
+    console.error('Error fetching CRM analytics:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch analytics' });
   }
 });
 
@@ -318,10 +620,6 @@ const STATUS_KEY_MAP: Record<string, number> = {
   prospected: 8,
   prospect: 8,
   '8': 8,
-  customerfollowup: 9,
-  'customer followup': 9,
-  'todays followup': 9,
-  '9': 9,
   meetings: 10,
   '10': 10,
 };
@@ -336,7 +634,6 @@ const STATUS_NAME_MAP: Record<number, string> = {
   6: 'Not Connected',
   7: 'Negotiation',
   8: 'Prospected',
-  9: 'Customer Followup',
   10: 'Meetings',
 };
 
@@ -413,13 +710,14 @@ router.get('/leads', async (req, res) => {
     }
 
     if (search) {
-      const q = String(search).trim().replace(/'/g, "''");
+      const q = String(search).trim().replace(/\\/g, '\\\\').replace(/'/g, "''");
       whereConditions.push(
-        `(l.name LIKE '%${q}%' OR l.contact LIKE '%${q}%' OR l.email LIKE '%${q}%' OR l.city LIKE '%${q}%' OR l.service LIKE '%${q}%')`
+        `(l.name LIKE '%${q}%' OR l.contact LIKE '%${q}%' OR l.email LIKE '%${q}%' OR l.city LIKE '%${q}%' OR l.state LIKE '%${q}%' OR l.source LIKE '%${q}%' OR COALESCE(l.lead_note, '') LIKE '%${q}%' OR l.service LIKE '%${q}%' OR CAST(l.id AS CHAR) LIKE '%${q}%' OR l.service IN (SELECT CAST(sv.service_id AS CHAR) FROM services sv WHERE sv.service_name LIKE '%${q}%') OR l.id IN (SELECT la.lead_id FROM lead_assign la LEFT JOIN users au ON au.id = la.assign_to LEFT JOIN staff_users asu ON asu.id = la.assign_to WHERE au.username LIKE '%${q}%' OR asu.name LIKE '%${q}%'))`
       );
     }
 
-    // Followup date filter: today / tomorrow / dayafter
+    // Followup date filter: today / tomorrow / dayafter — based on each lead's
+    // LATEST followup only, so rescheduling moves the lead out of old buckets
     if (followup) {
       const todayStr = new Date().toISOString().split('T')[0];
       const tomorrow = new Date();
@@ -429,17 +727,21 @@ router.get('/leads', async (req, res) => {
       dayafter.setDate(dayafter.getDate() + 2);
       const dayafterStr = dayafter.toISOString().split('T')[0];
       const fStr = String(followup);
-      if (fStr === 'today') {
+      const fuDate =
+        fStr === 'today'
+          ? todayStr
+          : fStr === 'tomorrow'
+            ? tomorrowStr
+            : fStr === 'dayafter'
+              ? dayafterStr
+              : null;
+      if (fuDate) {
         whereConditions.push(
-          `l.id IN (SELECT lead_id FROM lead_followups WHERE DATE(followup_date) = '${todayStr}')`
-        );
-      } else if (fStr === 'tomorrow') {
-        whereConditions.push(
-          `l.id IN (SELECT lead_id FROM lead_followups WHERE DATE(followup_date) = '${tomorrowStr}')`
-        );
-      } else if (fStr === 'dayafter') {
-        whereConditions.push(
-          `l.id IN (SELECT lead_id FROM lead_followups WHERE DATE(followup_date) = '${dayafterStr}')`
+          `l.id IN (
+            SELECT lf.lead_id FROM lead_followups lf
+            JOIN (SELECT lead_id, MAX(id) AS mid FROM lead_followups WHERE is_called = 0 GROUP BY lead_id) lt ON lf.id = lt.mid
+            WHERE DATE(lf.followup_date) = '${fuDate}'
+          )`
         );
       }
     }
@@ -556,6 +858,29 @@ router.get('/leads', async (req, res) => {
       }
     }
 
+    // Batch-fetch latest followup date for the current page's leads
+    const followupMap: Record<number, string> = {};
+    if (leadIds.length > 0) {
+      const fus = (await prisma
+        .$queryRawUnsafe(
+          `SELECT lf.lead_id, lf.followup_date
+           FROM lead_followups lf
+           JOIN (
+             SELECT lead_id, MAX(id) AS mid FROM lead_followups
+             WHERE lead_id IN (${leadIds.join(',')}) AND is_called = 0 GROUP BY lead_id
+           ) lt ON lf.id = lt.mid`
+        )
+        .catch(() => [] as any[])) as any[];
+      fus.forEach((f: any) => {
+        const d = f.followup_date
+          ? f.followup_date instanceof Date
+            ? f.followup_date.toISOString().split('T')[0]
+            : String(f.followup_date).split('T')[0].split(' ')[0]
+          : '';
+        if (d) followupMap[Number(f.lead_id)] = d;
+      });
+    }
+
     const sanitized = leadsRaw.map((l: any) => {
       const assign = assignMap[Number(l.id)];
       const sCode =
@@ -596,7 +921,7 @@ router.get('/leads', async (req, res) => {
           : 'Not Assigned',
         assignToId: assign?.assign_to || null,
         assignDate: assign?.assign_date || '',
-        followupDate: null, // fetched on-demand in details modal
+        followupDate: followupMap[Number(l.id)] || null,
         lead_type: Number(l.lead_type || 0),
         lead_status_code: sCode,
         lead_status_name: sName,
@@ -673,14 +998,19 @@ router.get('/leads/counts', async (req, res) => {
       GROUP BY COALESCE(la.lead_status, l.lead_type, 0)
     `);
 
-    // Followup counts from lead_followups — simple date-range SUM
+    // Followup counts — latest followup per lead only (matches the list filter)
+    const fuScope = followupWhere ? followupWhere.replace(/^WHERE/, 'AND') : '';
     const followupRow = await prisma.$queryRawUnsafe<any[]>(`
       SELECT
-        SUM(CASE WHEN DATE(followup_date) = '${todayStr}' THEN 1 ELSE 0 END) AS today_count,
-        SUM(CASE WHEN DATE(followup_date) = '${tomorrowStr}' THEN 1 ELSE 0 END) AS tomorrow_count,
-        SUM(CASE WHEN DATE(followup_date) = '${dayafterStr}' THEN 1 ELSE 0 END) AS dayafter_count
-      FROM lead_followups
-      ${followupWhere}
+        SUM(CASE WHEN DATE(lf.followup_date) = '${todayStr}' THEN 1 ELSE 0 END) AS today_count,
+        SUM(CASE WHEN DATE(lf.followup_date) = '${tomorrowStr}' THEN 1 ELSE 0 END) AS tomorrow_count,
+        SUM(CASE WHEN DATE(lf.followup_date) = '${dayafterStr}' THEN 1 ELSE 0 END) AS dayafter_count
+      FROM lead_followups lf
+      JOIN (
+        SELECT lead_id, MAX(id) AS mid FROM lead_followups lf2
+        WHERE is_called = 0 ${fuScope}
+        GROUP BY lead_id
+      ) lt ON lf.id = lt.mid
     `);
 
     const counts: Record<string, number> = {};
@@ -874,19 +1204,154 @@ router.post('/leads', validateBody(CreateLeadSchema), async (req, res) => {
   }
 });
 
+// 3a2. Bulk import leads from Excel/CSV (old CRM LeadsImport behaviour):
+// rows = [{ name, contact, service?, state?, city?, email? }], duplicates by
+// contact are skipped. `brand` picks the target table.
+router.post('/leads/import', async (req, res) => {
+  try {
+    const { brand = 'etaxwala', leads } = req.body || {};
+    if (!Array.isArray(leads) || leads.length === 0) {
+      return res.status(400).json({ success: false, error: 'leads array is required' });
+    }
+    const table =
+      brand === 'udyamikisan'
+        ? 'leads_udyamikisan'
+        : brand === 'sahakar'
+          ? 'leads_sahakarsamridhi'
+          : 'leads';
+    if (table !== 'leads' && !reqHas(req, 'leads:subbrands')) {
+      return res.status(403).json({
+        success: false,
+        error: "You don't have access to this option. Ask an admin to give you access.",
+      });
+    }
+    const companyId =
+      brand === 'udyamikisan' ? 'UDDYOMI001' : brand === 'sahakar' ? 'SAHAKAR01' : 'etaxwala';
+    const addedBy = Number((req as any).user?.user_id) || 1;
+    const clip = (v: unknown, max: number) => String(v ?? '').trim().slice(0, max);
+
+    let inserted = 0;
+    let skipped = 0;
+    const errors: string[] = [];
+
+    for (const row of leads.slice(0, 5000)) {
+      const name = clip(row?.name, 150);
+      const contact = String(row?.contact || row?.contacttt || row?.phone || '')
+        .replace(/\D/g, '')
+        .slice(-10);
+      if (!name || !contact) {
+        skipped++;
+        continue;
+      }
+      try {
+        const dup: any[] = await prisma.$queryRawUnsafe(
+          `SELECT id FROM \`${table}\` WHERE contact = ? OR contact LIKE ? LIMIT 1`,
+          contact,
+          `%${contact}`
+        );
+        if (dup.length) {
+          skipped++;
+          continue;
+        }
+        const maxRes: any[] = await prisma.$queryRawUnsafe(
+          `SELECT MAX(id) AS maxId FROM \`${table}\``
+        );
+        const nextId = (Number(maxRes[0]?.maxId) || 0) + 1;
+        const email = clip(
+          row?.email ||
+            `${contact}@${brand === 'udyamikisan' ? 'udyamikisan' : brand === 'sahakar' ? 'sahakar' : 'lead.etaxwala'}.in`,
+          150
+        );
+        const service = clip(row?.service, 150);
+        const state = clip(row?.state || 'Maharashtra', 80);
+        const city = clip(row?.city || 'Pune', 80);
+        const note = clip(row?.note || row?.source, 500);
+        const source = clip(brand, 40);
+
+        if (table === 'leads') {
+          await prisma.$executeRawUnsafe(
+            `INSERT INTO leads (id, name, email, contact, service, source, state, city, lead_note, added_by, is_assign, lead_type, is_customer, is_payment, company_id, date, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, NOW(), NOW(), NOW())`,
+            nextId,
+            name,
+            email,
+            contact,
+            service,
+            source,
+            state,
+            city,
+            note,
+            addedBy,
+            companyId
+          );
+        } else {
+          await prisma.$executeRawUnsafe(
+            `INSERT INTO \`${table}\` (id, name, email, contact, service, state, city, lead_note, added_by, is_assign, lead_type, is_customer, is_payment, company_id, date, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, NOW(), NOW(), NOW())`,
+            nextId,
+            name,
+            email,
+            contact,
+            service,
+            state,
+            city,
+            note,
+            addedBy,
+            companyId
+          );
+        }
+        inserted++;
+      } catch (e: any) {
+        skipped++;
+        console.error('Lead import row failed:', e?.message || e);
+        if (errors.length < 5) errors.push(`${name || contact}: could not import this row`);
+      }
+    }
+
+    _countsCache = null;
+    res.json({
+      success: true,
+      message: `Imported ${inserted} lead(s), skipped ${skipped} (duplicates/invalid).`,
+      data: { inserted, skipped, brand: table, errors },
+    });
+  } catch (error) {
+    console.error('Bulk lead import failed:', error);
+    res.status(500).json({ success: false, error: 'Failed to import leads' });
+  }
+});
+
 // 3b. Update Lead Status
 router.patch('/leads/:id/status', async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, note } = req.body;
+    const { status, note, source, lead_source } = req.body;
     const leadId = Number(id);
-    const newStatus = Number(status) || 0;
+    if (!leadId || isNaN(leadId)) {
+      return res.status(400).json({ success: false, error: 'Invalid lead id' });
+    }
+
+    let newStatus = 0;
+    if (status !== undefined && status !== null && status !== '') {
+      const sStr = String(status).toLowerCase().trim();
+      if (STATUS_KEY_MAP[sStr] !== undefined) {
+        newStatus = STATUS_KEY_MAP[sStr];
+      } else if (!isNaN(Number(sStr))) {
+        newStatus = Number(sStr);
+      }
+    }
 
     _countsCache = null; // Invalidate cache so counts update immediately
 
+    const srcStr = String(source || lead_source || '').toLowerCase();
+    const targetTables = srcStr.includes('sahakar')
+      ? ['leads_sahakarsamridhi', 'leads', 'leads_udyamikisan']
+      : srcStr.includes('udyami') || srcStr.includes('udd')
+        ? ['leads_udyamikisan', 'leads', 'leads_sahakarsamridhi']
+        : ['leads', 'leads_sahakarsamridhi', 'leads_udyamikisan'];
+
     const escNote = (note || '').replace(/'/g, "''");
     let updated: any = null;
-    for (const tbl of ['leads', 'leads_sahakarsamridhi', 'leads_udyamikisan']) {
+    for (const tbl of targetTables) {
       const n = await prisma
         .$executeRawUnsafe(
           `UPDATE ${tbl} SET lead_type = ${newStatus}${note ? `, lead_note = '${escNote}'` : ''}, updated_at = NOW() WHERE id = ${leadId}`
@@ -897,6 +1362,8 @@ router.patch('/leads/:id/status', async (req, res) => {
           .$queryRawUnsafe<any[]>(`SELECT * FROM ${tbl} WHERE id = ${leadId} LIMIT 1`)
           .then((r) => r[0] || null)
           .catch(() => null);
+        // Stop after matching the primary source table when source was explicitly provided
+        if (srcStr) break;
       }
     }
 
@@ -907,13 +1374,70 @@ router.patch('/leads/:id/status', async (req, res) => {
       )
       .catch(() => null);
 
+    // Status updated = followup call done — mark pending followups (today & overdue) as called
+    // so the lead drops out of Today's/Tomorrow's followup lists
+    await prisma
+      .$executeRawUnsafe(
+        `UPDATE lead_followups SET is_called = 1 WHERE lead_id = ${leadId} AND is_called = 0 AND followup_date <= CURDATE()`
+      )
+      .catch(() => null);
+
     res.json({
       success: true,
       message: 'Lead status updated in database',
       data: serializeBigInt(updated),
+      status_code: newStatus,
+      status_name: STATUS_NAME_MAP[newStatus] || 'New',
     });
   } catch (error) {
     res.status(500).json({ success: false, error: 'Failed to update lead status' });
+  }
+});
+
+// 3b2. Update Lead Details — name/contact/email/service/state/city
+router.patch('/leads/:id/details', async (req, res) => {
+  try {
+    const leadId = Number(req.params.id);
+    if (!leadId || isNaN(leadId)) {
+      return res.status(400).json({ success: false, error: 'Invalid lead id' });
+    }
+    const { name, contact, email, service, state, city, source, lead_source } = req.body || {};
+    const esc = (v: any) => String(v ?? '').replace(/'/g, "''");
+
+    const srcStr = String(source || lead_source || '').toLowerCase();
+    const targetTables = srcStr.includes('sahakar')
+      ? ['leads_sahakarsamridhi', 'leads', 'leads_udyamikisan']
+      : srcStr.includes('udyami') || srcStr.includes('udd')
+        ? ['leads_udyamikisan', 'leads', 'leads_sahakarsamridhi']
+        : ['leads', 'leads_sahakarsamridhi', 'leads_udyamikisan'];
+
+    const sets: string[] = ['updated_at = NOW()'];
+    if (name !== undefined) sets.push(`name = '${esc(name)}'`);
+    if (contact !== undefined) sets.push(`contact = '${esc(contact)}'`);
+    if (email !== undefined) sets.push(`email = '${esc(email)}'`);
+    if (service !== undefined) sets.push(`service = '${esc(service)}'`);
+    if (state !== undefined) sets.push(`state = '${esc(state)}'`);
+    if (city !== undefined) sets.push(`city = '${esc(city)}'`);
+
+    let updated = false;
+    for (const tbl of targetTables) {
+      const n = await prisma
+        .$executeRawUnsafe(`UPDATE ${tbl} SET ${sets.join(', ')} WHERE id = ${leadId}`)
+        .catch(() => 0);
+      if (n > 0) {
+        updated = true;
+        break;
+      }
+    }
+
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Lead not found' });
+    }
+    _countsCache = null;
+    res.json({ success: true, message: 'Lead details updated' });
+  } catch (error) {
+    console.error('Update lead details error:', error);
+    res.status(500).json({ success: false, error: 'Failed to update lead details' });
   }
 });
 
@@ -1142,7 +1666,7 @@ router.get('/leads/:id/remarks', async (req, res) => {
 router.post('/leads/:id/remarks', async (req, res) => {
   try {
     const leadId = Number(req.params.id);
-    const { remark, user_id, user_name, lead_source = 'etaxwala' } = req.body;
+    const { remark, user_id, user_name, lead_source = 'etaxwala', lead_status = 0 } = req.body;
 
     if (!leadId) return res.status(400).json({ success: false, error: 'Invalid lead id' });
     if (!remark) return res.status(400).json({ success: false, error: 'remark is required' });
@@ -1175,10 +1699,11 @@ router.post('/leads/:id/remarks', async (req, res) => {
 
     const escRemark = formattedRemark.replace(/'/g, "''");
     const escSource = normalizedSource.replace(/'/g, "''");
+    const resolvedLeadStatus = Number(lead_status) || 0;
     await prisma
       .$executeRawUnsafe(
         `INSERT INTO lead_remarks (user_id, lead_id, lead_status, lead_remark, lead_source, date)
-         VALUES (${resolvedUserId}, ${leadId}, 0, '${escRemark}', '${escSource}', NOW())`
+         VALUES (${resolvedUserId}, ${leadId}, ${resolvedLeadStatus}, '${escRemark}', '${escSource}', NOW())`
       )
       .catch(() => 0);
     const inserted: any[] = [];
@@ -1570,13 +2095,24 @@ router.get('/tasks', async (req, res) => {
     }
 
     if (search) {
-      whereClause +=
-        ' AND (ot.task_name LIKE ? OR c.name LIKE ? OR c.business LIKE ? OR s.service_name LIKE ?)';
-      const searchParam = `%${search}%`;
-      params.push(searchParam, searchParam, searchParam, searchParam);
+      whereClause += ` AND (ot.task_name LIKE ? OR c.name LIKE ? OR c.business LIKE ? OR c.contact LIKE ? OR c.email LIKE ? OR s.service_name LIKE ? OR ${TASK_ASSIGNEE_SEARCH_SQL} LIKE ? OR ab.username LIKE ? OR ab_by.username LIKE ? OR CAST(ot.task_id AS CHAR) LIKE ?)`;
+      const searchParam = `%${String(search).trim()}%`;
+      params.push(
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam
+      );
     }
 
-    // KEY FIX: JOIN both staff_users AND users tables since task_assign.assign_to stores users.id (legacy)
+    // task_assign.assign_to stores users.id (operation-staff dropdown reads users).
+    // Prefer users.username: the same numeric id in staff_users can be a different person.
     const query = `
       SELECT 
         ot.task_id, 
@@ -1593,7 +2129,7 @@ router.get('/tasks', async (req, res) => {
         ta.actual_task_status,
         ta.assign_by,
         ta.task_status,
-        COALESCE(su.name, u.username, CONCAT('User #', ta.assign_to)) as assigned_to_name,
+        ${TASK_ASSIGNEE_NAME_SQL} as assigned_to_name,
         c.name as customer_name, 
         c.business as company_name,
         c.contact as customer_contact,
@@ -2009,7 +2545,7 @@ router.get('/quotations', async (req, res) => {
           where: { quotation_id: { in: quoteIds } },
         }),
         prisma.$queryRawUnsafe<any[]>(
-          `SELECT service_id, service_name, service_price FROM services`
+          `SELECT service_id, service_name, service_price, description FROM services`
         ),
       ]);
 
@@ -2020,14 +2556,14 @@ router.get('/quotations', async (req, res) => {
       if (missingLeadIds.length > 0) {
         const uLeads: any[] = (await prisma
           .$queryRawUnsafe(
-            `SELECT id, name, contact, email, service, city, quoted_price FROM leads_udyamikisan WHERE id IN (${missingLeadIds.join(',')})`
+            `SELECT id, name, contact, email, service, city, state, quoted_price FROM leads_udyamikisan WHERE id IN (${missingLeadIds.join(',')})`
           )
           .catch(() => [])) as any[];
         uLeads.forEach((l) => leadMap.set(Number(l.id), l));
 
         const sLeads: any[] = (await prisma
           .$queryRawUnsafe(
-            `SELECT id, name, contact, email, service, city, quoted_price FROM leads_sahakarsamridhi WHERE id IN (${missingLeadIds.join(',')})`
+            `SELECT id, name, contact, email, service, city, state, quoted_price FROM leads_sahakarsamridhi WHERE id IN (${missingLeadIds.join(',')})`
           )
           .catch(() => [])) as any[];
         sLeads.forEach((l) => {
@@ -2042,11 +2578,12 @@ router.get('/quotations', async (req, res) => {
         salesMap.get(qIdStr)!.push(s);
       });
 
-      const serviceMap = new Map<number, { name: string; price: number }>();
+      const serviceMap = new Map<number, { name: string; price: number; description: string }>();
       allServices.forEach((s) =>
         serviceMap.set(Number(s.service_id), {
           name: s.service_name,
           price: Number(s.service_price || 0),
+          description: s.description || '',
         })
       );
 
@@ -2087,7 +2624,7 @@ router.get('/quotations', async (req, res) => {
 
       const enriched = quotations.map((q) => {
         const l = q.lead_id ? leadMap.get(Number(q.lead_id)) : null;
-        const items = salesMap.get(String(q.id)) || [];
+        const rawItems = salesMap.get(String(q.id)) || [];
 
         const sNum = Number(l?.service);
         let serviceName = 'Company Registration & Compliance';
@@ -2103,6 +2640,18 @@ router.get('/quotations', async (req, res) => {
           servicePrice = match.price;
         }
 
+        const items = rawItems.map((item) => {
+          const svc = item.service_id ? serviceMap.get(Number(item.service_id)) : undefined;
+          return {
+            ...item,
+            service_name:
+              item.service_name ||
+              svc?.name ||
+              (item.service_id ? `Service #${item.service_id}` : serviceName),
+            service_description: item.service_description || svc?.description || '',
+          };
+        });
+
         if (l?.quoted_price && Number(l.quoted_price) > 0) {
           servicePrice = Number(l.quoted_price);
         }
@@ -2111,7 +2660,7 @@ router.get('/quotations', async (req, res) => {
         let calculatedTotal = servicePrice;
         if (items.length > 0) {
           calculatedTotal = items.reduce(
-            (sum, item) => sum + Number(item.amount || item.price || 0),
+            (sum, item) => sum + Number(item.amount ?? item.price ?? 0),
             0
           );
         }
@@ -2119,11 +2668,12 @@ router.get('/quotations', async (req, res) => {
         return {
           ...q,
           client_name: l?.name || `Client #${q.lead_id}`,
-          service_name: serviceName,
+          service_name: items[0]?.service_name || serviceName,
           total_amount: calculatedTotal,
           contact: l?.contact || '',
           email: l?.email || '',
           city: l?.city || '',
+          state: l?.state || '',
           sales_items: items,
         };
       });
@@ -2142,7 +2692,13 @@ router.get('/categories', async (req, res) => {
   try {
     const categories: any[] = (await prisma
       .$queryRawUnsafe(
-        `SELECT category_id, category_name FROM categories ORDER BY category_name ASC`
+        `SELECT c.category_id, c.category_name,
+                (SELECT COUNT(*) FROM services s WHERE s.category_id = c.category_id) AS services_count,
+                (SELECT COUNT(*) FROM orders o
+                  JOIN combo_packages cp ON cp.cp_id = o.package_id
+                  JOIN services s ON s.service_id = cp.cp_title
+                  WHERE s.category_id = c.category_id) AS orders_count
+         FROM categories c ORDER BY c.category_name ASC`
       )
       .catch(() => [])) as any[];
     if (categories && categories.length > 0) {
@@ -2199,6 +2755,24 @@ router.get('/services-by-category/:categoryId', async (req, res) => {
   } catch (error) {
     console.error('Error fetching services by category:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch services' });
+  }
+});
+
+// Combo package detail by cp_id (used to prefill Create Customer for custom packages)
+router.get('/combo-package/:cpId', async (req, res) => {
+  try {
+    const cpId = Number(req.params.cpId);
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT cp_id, service_id, cp_title, cp_type, cp_discount FROM combo_packages WHERE cp_id = ? LIMIT 1`,
+      cpId
+    );
+    if (!rows.length) {
+      return res.status(404).json({ success: false, error: 'Package not found' });
+    }
+    res.json({ success: true, data: rows[0] });
+  } catch (error) {
+    console.error('Error fetching combo package:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch package' });
   }
 });
 
@@ -2326,14 +2900,20 @@ router.get('/customers', async (req, res) => {
         .trim()
         .replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
       whereConditions.push(
-        '(c.name LIKE ? OR c.business LIKE ? OR c.contact LIKE ? OR c.email LIKE ? OR c.city LIKE ?)'
+        '(c.name LIKE ? OR c.business LIKE ? OR c.contact LIKE ? OR c.email LIKE ? OR c.city LIKE ? OR o.sub_customer_name LIKE ? OR o.order_id LIKE ? OR s.service_name LIKE ? OR u.username LIKE ?)'
       );
-      whereParams.push(like, like, like, like, like);
+      whereParams.push(like, like, like, like, like, like, like, like, like);
     }
     const whereSql = whereConditions.join(' AND ');
 
     const countRes = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT COUNT(*) as total FROM orders o LEFT JOIN customers c ON o.customer_id = c.id WHERE ${whereSql}`,
+      `SELECT COUNT(*) as total
+       FROM orders o
+       LEFT JOIN combo_packages cp ON o.package_id = cp.cp_id
+       LEFT JOIN services s ON cp.cp_title = s.service_id
+       LEFT JOIN customers c ON o.customer_id = c.id
+       LEFT JOIN users u ON c.added_by = u.id
+       WHERE ${whereSql}`,
       ...whereParams
     );
     const total = Number(countRes[0]?.total || 0);
@@ -2362,6 +2942,10 @@ router.get('/customers', async (req, res) => {
         ce.emi_paid_amount,
         ce.emi_unpaid_amount,
         ce.emi_due_date,
+        ce.emi_type,
+        ce.second_emi,
+        DATE_FORMAT(ce.emi_due_date, '%Y-%m-%d') AS emi_due_ymd,
+        DATE_FORMAT(ce.second_emi_due_date, '%Y-%m-%d') AS emi_due2_ymd,
         u.username AS added_by_name
        FROM orders o
        LEFT JOIN combo_packages cp ON o.package_id = cp.cp_id
@@ -2415,6 +2999,10 @@ router.get('/customers', async (req, res) => {
         paid: paidAmt,
         unpaid: unpaidAmt,
         dueDate,
+        emiType: c.emi_type !== null && c.emi_type !== undefined ? Number(c.emi_type) : 1,
+        emiSecond: c.second_emi ? Number(c.second_emi) : 0,
+        emiDueDate: c.emi_due_ymd || '',
+        emiDueDate2: c.emi_due2_ymd || '',
         date: formatDateDmy(c.order_date) || '',
       };
     });
@@ -2567,24 +3155,6 @@ router.post('/customers/add-offline', async (req, res) => {
       },
     });
 
-    // Task configuration arrays
-    const no_customer_support_task_service_ids = [
-      22, 23, 33, 61, 62, 64, 65, 66, 67, 68, 69, 70, 72,
-    ];
-    const single_task_service_ids = [
-      106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-      125, 126, 127, 128, 129, 130, 229, 230, 236, 255, 265, 284,
-    ];
-    const tasks_array = [
-      'Form INC 20A',
-      'Form ADT 1',
-      'Balance Sheet Preparation',
-      'ITR Filing',
-      'DIN KYC',
-      'Form AOC 4',
-      'Form MGT 7A',
-    ];
-
     // Get target services BEFORE creating customer
     let targetServices: { service_id: number; service_name: string; category_id: number }[] = [];
 
@@ -2729,7 +3299,7 @@ router.post('/customers/add-offline', async (req, res) => {
         package_id: packageIdForOrder,
         order_id: order_id_str,
         payment_id: payment_id_str,
-        total_amount: Number(customer_paid_amount || 0),
+        total_amount: Number(customer_total_service_price || customer_paid_amount || 0),
         payment_status: 1,
       },
     });
@@ -2749,7 +3319,12 @@ router.post('/customers/add-offline', async (req, res) => {
         emi_type: Number(customer_payment_mode) || 1,
         emi_total_amount: Number(customer_total_service_price || 0),
         emi_paid_amount: Number(customer_paid_amount || 0),
-        emi_unpaid_amount: Number(customer_unpaid_amount || 0),
+        emi_unpaid_amount:
+          Number(customer_unpaid_amount) ||
+          Math.max(
+            Number(customer_total_service_price || 0) - Number(customer_paid_amount || 0),
+            0
+          ),
         emi_due_date: customer_due_date ? new Date(customer_due_date) : null,
         second_emi: customer_unpaid_amount2 ? Number(customer_unpaid_amount2) : null,
         second_emi_due_date: customer_due_date2 ? new Date(customer_due_date2) : null,
@@ -2758,144 +3333,19 @@ router.post('/customers/add-offline', async (req, res) => {
       },
     });
 
-    // 4. Task Creation in operation_tasks table (Exact OMController.php Rules)
-    const createdTasks: any[] = [];
+    // 4. Task Creation in operation_tasks table (shared helper — same rules as add-order)
     const maxTask = await prisma.operation_tasks.findFirst({
       orderBy: { task_id: 'desc' },
       select: { task_id: true },
     });
-    let currentTaskId = (maxTask?.task_id || 4911) + 1;
-
-    for (const serv of targetServices) {
-      const sid = serv.service_id;
-      const sName = serv.service_name;
-      const catId = serv.category_id;
-
-      // CASE 1: Single Task Services
-      if (single_task_service_ids.includes(sid)) {
-        // Main Task
-        const t1 = await prisma.operation_tasks.create({
-          data: {
-            task_id: currentTaskId++,
-            cust_id: custId,
-            service_id: sid,
-            order_id: orderId,
-            task_name: sName,
-            added_by: staffUserId,
-            is_assign: 0,
-            is_return: 0,
-            original_task_status: 1,
-            assign_date: new Date(),
-            created_at: new Date(),
-            updated_at: new Date(),
-          },
-        });
-        createdTasks.push(t1);
-
-        // Customer Support
-        const t2 = await prisma.operation_tasks.create({
-          data: {
-            task_id: currentTaskId++,
-            cust_id: custId,
-            service_id: sid,
-            order_id: orderId,
-            task_name: 'Customer Support',
-            added_by: staffUserId,
-            is_assign: 0,
-            is_return: 0,
-            original_task_status: 1,
-            assign_date: new Date(),
-            created_at: new Date(),
-            updated_at: new Date(),
-          },
-        });
-        createdTasks.push(t2);
-      } else {
-        // CASE 2: Normal Services
-        // 1. Main Service Task (Always created)
-        const t1 = await prisma.operation_tasks.create({
-          data: {
-            task_id: currentTaskId++,
-            cust_id: custId,
-            service_id: sid,
-            order_id: orderId,
-            task_name: sName,
-            added_by: staffUserId,
-            is_assign: 0,
-            is_return: 0,
-            original_task_status: 1,
-            assign_date: new Date(),
-            created_at: new Date(),
-            updated_at: new Date(),
-          },
-        });
-        createdTasks.push(t1);
-
-        // 2. Customer Support Task (If allowed)
-        if (!no_customer_support_task_service_ids.includes(sid)) {
-          const t2 = await prisma.operation_tasks.create({
-            data: {
-              task_id: currentTaskId++,
-              cust_id: custId,
-              service_id: sid,
-              order_id: orderId,
-              task_name: 'Customer Support',
-              added_by: staffUserId,
-              is_assign: 0,
-              is_return: 0,
-              original_task_status: 1,
-              assign_date: new Date(),
-              created_at: new Date(),
-              updated_at: new Date(),
-            },
-          });
-          createdTasks.push(t2);
-        }
-
-        // 3. Category Specific Extra Tasks
-        if (catId === 4) {
-          // Company Incorporation - 7 Subtasks
-          for (const tName of tasks_array) {
-            const tCat = await prisma.operation_tasks.create({
-              data: {
-                task_id: currentTaskId++,
-                cust_id: custId,
-                service_id: sid,
-                order_id: orderId,
-                task_name: tName,
-                added_by: staffUserId,
-                is_assign: 0,
-                is_return: 0,
-                original_task_status: 1,
-                assign_date: new Date(),
-                created_at: new Date(),
-                updated_at: new Date(),
-              },
-            });
-            createdTasks.push(tCat);
-          }
-        } else if (catId === 1) {
-          // DSC Services - 1 Extra Task
-          const tDsc = await prisma.operation_tasks.create({
-            data: {
-              task_id: currentTaskId++,
-              cust_id: custId,
-              service_id: sid,
-              order_id: orderId,
-              task_name: 'DSC Application',
-              added_by: staffUserId,
-              is_assign: 0,
-              is_return: 0,
-              original_task_status: 1,
-              assign_date: new Date(),
-              created_at: new Date(),
-              updated_at: new Date(),
-            },
-          });
-          createdTasks.push(tDsc);
-        }
-      }
-    }
+    const taskResult = await createServiceOperationTasks({
+      custId,
+      orderId,
+      staffUserId,
+      services: targetServices,
+      startTaskId: (maxTask?.task_id || 4911) + 1,
+    });
+    const createdTasks = { length: taskResult.created };
 
     // 5. Update Coupon remaining count if applied
     if (coupon_code) {
@@ -3147,34 +3597,60 @@ router.put('/customers/:id', async (req, res) => {
       total_amount,
       paid_amount,
       unpaid_amount,
+      order_id,
     } = req.body;
 
-    await prisma.customers.update({
+    if (!Number.isInteger(custId) || custId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid customer' });
+    }
+
+    // Amounts are stored as whole rupees.
+    const money = (v: unknown) => Math.round(Number(v) || 0);
+
+    // Manage Customer lists one row per order, so EMI changes must go to that order.
+    const orderId = order_id ? Number(order_id) : 0;
+    if (orderId) {
+      const order = Number.isInteger(orderId)
+        ? await prisma.orders.findFirst({ where: { id: orderId }, select: { customer_id: true } })
+        : null;
+      if (!order || Number(order.customer_id) !== custId) {
+        return res
+          .status(400)
+          .json({ success: false, message: 'This order does not belong to the customer' });
+      }
+    }
+
+    const updated = await prisma.customers.updateMany({
       where: { id: custId },
       data: {
-        ...(name ? { name } : {}),
-        ...(business !== undefined ? { business } : {}),
-        ...(email ? { email } : {}),
-        ...(contact ? { contact } : {}),
-        ...(state ? { state } : {}),
-        ...(city ? { city } : {}),
-        ...(total_amount !== undefined ? { service_price: Number(total_amount) } : {}),
+        ...(name ? { name: String(name) } : {}),
+        ...(business !== undefined ? { business: String(business ?? '') } : {}),
+        ...(email ? { email: String(email) } : {}),
+        ...(contact ? { contact: String(contact) } : {}),
+        ...(state ? { state: String(state) } : {}),
+        ...(city ? { city: String(city) } : {}),
+        ...(total_amount !== undefined ? { service_price: money(total_amount) } : {}),
       },
     });
+    if (!updated.count) {
+      const exists = await prisma.customers.count({ where: { id: custId } });
+      if (!exists) return res.status(404).json({ success: false, message: 'Customer not found' });
+    }
 
     if (total_amount !== undefined || paid_amount !== undefined || unpaid_amount !== undefined) {
       const existingEmi = await prisma.customer_emi.findFirst({
-        where: { customer_id: custId },
+        where: orderId ? { order_id: orderId } : { customer_id: custId },
         orderBy: { emi_id: 'desc' },
+        select: { emi_id: true },
       });
 
       if (existingEmi) {
-        await prisma.customer_emi.update({
+        await prisma.customer_emi.updateMany({
           where: { emi_id: existingEmi.emi_id },
           data: {
-            ...(total_amount !== undefined ? { emi_total_amount: Number(total_amount) } : {}),
-            ...(paid_amount !== undefined ? { emi_paid_amount: Number(paid_amount) } : {}),
-            ...(unpaid_amount !== undefined ? { emi_unpaid_amount: Number(unpaid_amount) } : {}),
+            ...(total_amount !== undefined ? { emi_total_amount: money(total_amount) } : {}),
+            ...(paid_amount !== undefined ? { emi_paid_amount: money(paid_amount) } : {}),
+            ...(unpaid_amount !== undefined ? { emi_unpaid_amount: money(unpaid_amount) } : {}),
           },
         });
       } else {
@@ -3182,18 +3658,21 @@ router.put('/customers/:id', async (req, res) => {
           orderBy: { emi_id: 'desc' },
           select: { emi_id: true },
         });
-        const latestOrder = await prisma.orders.findFirst({
-          where: { customer_id: String(custId) },
-          orderBy: { id: 'desc' },
-        });
+        const latestOrder = orderId
+          ? null
+          : await prisma.orders.findFirst({
+              where: { customer_id: String(custId) },
+              orderBy: { id: 'desc' },
+              select: { id: true },
+            });
         await prisma.customer_emi.create({
           data: {
             emi_id: (maxEmi?.emi_id || 0) + 1,
             customer_id: custId,
-            order_id: latestOrder?.id || 0,
-            emi_total_amount: Number(total_amount || 0),
-            emi_paid_amount: Number(paid_amount || 0),
-            emi_unpaid_amount: Number(unpaid_amount || 0),
+            order_id: orderId || latestOrder?.id || 0,
+            emi_total_amount: money(total_amount),
+            emi_paid_amount: money(paid_amount),
+            emi_unpaid_amount: money(unpaid_amount),
             emi_type: 1,
             emi_comment: '',
             date: new Date(),
@@ -4691,14 +5170,18 @@ router.get('/customer-details-list', async (req, res) => {
         .trim()
         .replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
       whereConditions.push(
-        '(c.name LIKE ? OR c.email LIKE ? OR c.contact LIKE ? OR c.state LIKE ? OR c.city LIKE ?)'
+        '(c.name LIKE ? OR c.business LIKE ? OR c.email LIKE ? OR c.contact LIKE ? OR c.state LIKE ? OR c.city LIKE ? OR s.service_name LIKE ? OR u.username LIKE ?)'
       );
-      whereParams.push(like, like, like, like, like);
+      whereParams.push(like, like, like, like, like, like, like, like);
     }
     const whereSql = whereConditions.join(' AND ');
 
     const countRes = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT COUNT(*) as total FROM customers c WHERE ${whereSql}`,
+      `SELECT COUNT(*) as total
+       FROM customers c
+       LEFT JOIN users u ON u.id = c.added_by
+       LEFT JOIN services s ON s.service_id = c.service
+       WHERE ${whereSql}`,
       ...whereParams
     );
     const total = Number(countRes[0]?.total || 0);
@@ -4946,48 +5429,14 @@ router.post('/customers/:id/orders', async (req, res) => {
       ];
     }
 
-    const no_customer_support_task_service_ids = [
-      22, 23, 33, 61, 62, 64, 65, 66, 67, 68, 69, 70, 72,
-    ];
-    for (const serv of targetServices) {
-      await prisma.operation_tasks.create({
-        data: {
-          task_id: currentTaskId++,
-          cust_id: custId,
-          service_id: serv.service_id,
-          order_id: orderId,
-          sub_customer_name: sub_customer_name || null,
-          task_name: serv.service_name,
-          added_by: staffUserId,
-          is_assign: 0,
-          is_return: 0,
-          original_task_status: 1,
-          assign_date: new Date(),
-          created_at: new Date(),
-          updated_at: new Date(),
-        },
-      });
-
-      if (!no_customer_support_task_service_ids.includes(serv.service_id)) {
-        await prisma.operation_tasks.create({
-          data: {
-            task_id: currentTaskId++,
-            cust_id: custId,
-            service_id: serv.service_id,
-            order_id: orderId,
-            sub_customer_name: sub_customer_name || null,
-            task_name: 'Customer Support',
-            added_by: staffUserId,
-            is_assign: 0,
-            is_return: 0,
-            original_task_status: 1,
-            assign_date: new Date(),
-            created_at: new Date(),
-            updated_at: new Date(),
-          },
-        });
-      }
-    }
+    await createServiceOperationTasks({
+      custId,
+      orderId,
+      staffUserId,
+      services: targetServices,
+      subCustomerName: sub_customer_name || null,
+      startTaskId: currentTaskId,
+    });
 
     res.json({
       success: true,
@@ -5002,148 +5451,298 @@ router.post('/customers/:id/orders', async (req, res) => {
 
 // 13f. Manage Customer Action: Create Customer from Existing Order (createCustomer)
 // Creates a new Customer account and transfers the existing order & its operation tasks
-router.post('/customers/create-from-order', async (req, res) => {
-  try {
-    const {
-      old_customer_id,
-      order_id,
-      customer_name,
-      customer_businessName,
-      sub_customer_name,
-      customer_email,
-      customer_mobile,
-      customer_state,
-      customer_city,
-      customer_service,
-      customer_service_id,
-      customer_total_service_price,
-      apply_coupon,
-    } = req.body;
+router.post(
+  '/customers/create-from-order',
+  emiProofUpload.single('payment_screenshot'),
+  async (req, res) => {
+    try {
+      const {
+        old_customer_id,
+        order_id,
+        customer_name,
+        customer_businessName,
+        sub_customer_name,
+        customer_email,
+        customer_mobile,
+        customer_state,
+        customer_city,
+        customer_service,
+        customer_service_id,
+        customer_total_service_price,
+        apply_coupon,
+        customer_payment_mode,
+        customer_paid_amount,
+        customer_unpaid_amount,
+        customer_unpaid_amount2,
+        customer_due_date,
+        customer_due_date2,
+      } = req.body;
 
-    if (!customer_name || !customer_email || !customer_mobile) {
-      return res
-        .status(400)
-        .json({ success: false, message: 'Customer name, email, and mobile are required' });
-    }
+      if (!customer_name || !customer_email || !customer_mobile) {
+        return res
+          .status(400)
+          .json({ success: false, message: 'Customer name, email, and mobile are required' });
+      }
 
-    const oldCustId = Number(old_customer_id);
-    const orderIdNum = Number(order_id);
-    console.log('Create Customer from Order - req.user:', (req as any).user);
-    const staffUserId = (req as any).user?.user_id || Number(req.body?.staff_user_id) || 40;
+      const oldCustId = Number(old_customer_id);
+      const orderIdNum = Number(order_id);
+      console.log('Create Customer from Order - req.user:', (req as any).user);
+      const staffUserId = (req as any).user?.user_id || Number(req.body?.staff_user_id) || 40;
 
-    // 1. Create Lead in leads table (using raw SQL to bypass autoincrement issue)
-    const companyName = customer_businessName || '';
-    await prisma.$executeRawUnsafe(
-      `INSERT INTO leads (name, email, contact, service, state, city, added_by, lead_type, is_customer, company_id)
+      // 1. Create Lead in leads table (using raw SQL to bypass autoincrement issue)
+      const companyName = customer_businessName || '';
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO leads (name, email, contact, service, state, city, added_by, lead_type, is_customer, company_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      customer_name,
-      customer_email,
-      customer_mobile,
-      customer_service || '1',
-      customer_state || '',
-      customer_city || '',
-      staffUserId,
-      1,
-      1,
-      'ETax1'
-    );
+        customer_name,
+        customer_email,
+        customer_mobile,
+        customer_service || '1',
+        customer_state || '',
+        customer_city || '',
+        staffUserId,
+        1,
+        1,
+        'ETax1'
+      );
 
-    // Get the created lead
-    const lead = await prisma.$queryRawUnsafe<{ id: number }[]>(
-      `SELECT id FROM leads WHERE email = ? AND contact = ? ORDER BY id DESC LIMIT 1`,
-      customer_email,
-      customer_mobile
-    );
-    const leadId = lead[0]?.id;
+      // Get the created lead
+      const lead = await prisma.$queryRawUnsafe<{ id: number }[]>(
+        `SELECT id FROM leads WHERE email = ? AND contact = ? ORDER BY id DESC LIMIT 1`,
+        customer_email,
+        customer_mobile
+      );
+      const leadId = lead[0]?.id;
 
-    // 2. Create New Customer (with manual ID since not auto-increment)
-    const maxCust = await prisma.$queryRawUnsafe<{ max_id: number }[]>(
-      'SELECT MAX(id) as max_id FROM customers'
-    );
-    const nextCustId = (maxCust[0]?.max_id || 0) + 1;
+      // 2. Create New Customer (with manual ID since not auto-increment)
+      const maxCust = await prisma.$queryRawUnsafe<{ max_id: number }[]>(
+        'SELECT MAX(id) as max_id FROM customers'
+      );
+      const nextCustId = (maxCust[0]?.max_id || 0) + 1;
 
-    const newCustomer = await prisma.customers.create({
-      data: {
-        id: nextCustId,
-        lead_id: leadId,
-        name: customer_name,
-        business: customer_businessName || '',
-        email: customer_email,
-        contact: customer_mobile,
-        service: String(customer_service_id || customer_service || '1'),
-        service_price: Number(customer_total_service_price) || 0,
-        state: customer_state || '',
-        city: customer_city || '',
-        password: '123456',
-        company_id: 'ETax1',
-        customer_token: 'cust_' + Date.now(),
-        added_by: staffUserId,
-        is_approve: 1,
-        date: new Date(),
-      } as any,
-    });
-
-    const newCustId = newCustomer.id;
-
-    // 3. TRANSFER EXISTING ORDER: update orders set customer_id = newCustId
-    if (orderIdNum) {
-      await prisma.orders.updateMany({
-        where: { id: orderIdNum },
+      const newCustomer = await prisma.customers.create({
         data: {
-          customer_id: String(newCustId),
-          company_name: customer_businessName || customer_name,
-          ...(sub_customer_name ? { sub_customer_name } : {}),
-        },
+          id: nextCustId,
+          lead_id: leadId,
+          name: customer_name,
+          business: customer_businessName || '',
+          email: customer_email,
+          contact: customer_mobile,
+          service: String(customer_service_id || customer_service || '1'),
+          service_price: Number(customer_total_service_price) || 0,
+          state: customer_state || '',
+          city: customer_city || '',
+          password: '123456',
+          company_id: 'ETax1',
+          customer_token: 'cust_' + Date.now(),
+          added_by: staffUserId,
+          is_approve: 1,
+          date: new Date(),
+        } as any,
       });
 
-      // 4. TRANSFER OPERATION TASKS for this order
-      await prisma.operation_tasks.updateMany({
-        where: { order_id: orderIdNum },
-        data: {
-          cust_id: newCustId,
-          ...(sub_customer_name ? { sub_customer_name } : {}),
-        },
-      });
+      const newCustId = newCustomer.id;
 
-      // 5. TRANSFER EMI for this order
-      await prisma.customer_emi.updateMany({
-        where: { order_id: orderIdNum },
-        data: {
-          customer_id: newCustId,
-        },
-      });
-    }
+      // Count the old customer's orders BEFORE transferring this order —
+      // afterwards the moved order no longer belongs to them
+      const oldOrderCountRows: any[] = orderIdNum
+        ? await prisma.$queryRawUnsafe(
+            `SELECT COUNT(*) AS c FROM orders WHERE customer_id = ?`,
+            String(oldCustId)
+          )
+        : [{ c: 0 }];
+      const oldOrderCountBefore = Number(oldOrderCountRows[0]?.c || 0);
 
-    // 6. Handle Coupon if applied
-    if (apply_coupon) {
-      const couponRecord = await prisma.coupons.findFirst({
-        where: { coupon_name: apply_coupon },
-      });
-      if (couponRecord) {
-        const remaining = Math.max(couponRecord.coupon_remaining - 1, 0);
-        await prisma.coupons.update({
-          where: { coupon_id: couponRecord.coupon_id },
+      // 3. TRANSFER EXISTING ORDER: update orders set customer_id = newCustId
+      if (orderIdNum) {
+        await prisma.orders.updateMany({
+          where: { id: orderIdNum },
           data: {
-            coupon_remaining: remaining,
-            is_active: remaining === 0 ? 1 : couponRecord.is_active,
+            customer_id: String(newCustId),
+            company_name: customer_businessName || customer_name,
+            ...(sub_customer_name ? { sub_customer_name } : {}),
           },
         });
-      }
-    }
 
-    res.json({
-      success: true,
-      message: 'New Customer account created and order transferred successfully!',
-      data: {
-        new_customer_id: newCustId,
-        lead_id: leadId,
-      },
-    });
-  } catch (error: any) {
-    console.error('Error creating customer from order:', error);
-    res.status(500).json({ success: false, message: error.message || 'Failed to create customer' });
+        // 4. TRANSFER OPERATION TASKS for this order
+        const orderTasks: any[] = await prisma.$queryRawUnsafe(
+          `SELECT task_id FROM operation_tasks WHERE order_id = ?`,
+          orderIdNum
+        );
+        const movedTaskIds: number[] = orderTasks.map((t: any) => Number(t.task_id));
+
+        // Legacy tasks may have order_id = NULL. Resolve the order's service ids
+        // from its combo package and match unassigned-order tasks by cust_id +
+        // service_id so only this order's tasks move (old customer may have
+        // multiple orders).
+        const orderRow: any[] = await prisma.$queryRawUnsafe(
+          `SELECT package_id FROM orders WHERE id = ? LIMIT 1`,
+          orderIdNum
+        );
+        const pkgId = orderRow[0]?.package_id;
+        let orderServiceIds: number[] = [];
+        if (pkgId !== null && pkgId !== undefined && String(pkgId) !== '') {
+          const cpRows: any[] = await prisma.$queryRawUnsafe(
+            `SELECT cp_type, cp_title, service_id FROM combo_packages WHERE cp_id = ? LIMIT 1`,
+            Number(pkgId)
+          );
+          const cp = cpRows[0];
+          if (cp) {
+            if (Number(cp.cp_type) === 5) {
+              orderServiceIds = String(cp.service_id || '')
+                .split(',')
+                .map((n: string) => Number(n.trim()))
+                .filter((n: number) => !isNaN(n) && n > 0);
+            } else {
+              const sid = Number(cp.cp_title);
+              if (!isNaN(sid) && sid > 0) orderServiceIds = [sid];
+            }
+          } else {
+            const sid = Number(pkgId);
+            if (!isNaN(sid) && sid > 0) orderServiceIds = [sid];
+          }
+        }
+
+        if (orderServiceIds.length > 0) {
+          const svcIdsStr = orderServiceIds.join(',');
+          const legacyTasks: any[] = await prisma.$queryRawUnsafe(
+            `SELECT task_id FROM operation_tasks WHERE cust_id = ? AND order_id IS NULL AND service_id IN (${svcIdsStr})`,
+            oldCustId
+          );
+          for (const t of legacyTasks) {
+            const tid = Number(t.task_id);
+            if (!movedTaskIds.includes(tid)) movedTaskIds.push(tid);
+          }
+        }
+
+        // Fallback: if the old customer had only this one order, move all of
+        // their remaining unassigned-order tasks too
+        if (oldOrderCountBefore === 1) {
+          const legacyTasks: any[] = await prisma.$queryRawUnsafe(
+            `SELECT task_id FROM operation_tasks WHERE cust_id = ? AND order_id IS NULL`,
+            oldCustId
+          );
+          for (const t of legacyTasks) {
+            const tid = Number(t.task_id);
+            if (!movedTaskIds.includes(tid)) movedTaskIds.push(tid);
+          }
+        }
+
+        if (movedTaskIds.length > 0) {
+          const taskIdsStr = movedTaskIds.join(',');
+          await prisma.$executeRawUnsafe(
+            `UPDATE operation_tasks SET cust_id = ?${sub_customer_name ? ', sub_customer_name = ?' : ''} WHERE task_id IN (${taskIdsStr})`,
+            ...(sub_customer_name ? [newCustId, sub_customer_name] : [newCustId])
+          );
+
+          // 4b. TRANSFER WORK TIMELINE entries linked to those tasks
+          await prisma.$executeRawUnsafe(
+            `UPDATE customer_work_timeline SET cust_id = ? WHERE task_id IN (${taskIdsStr})`,
+            newCustId
+          );
+        }
+
+        // 5. TRANSFER EMI for this order
+        const orderEmis: any[] = await prisma.$queryRawUnsafe(
+          `SELECT emi_id FROM customer_emi WHERE order_id = ?`,
+          orderIdNum
+        );
+        const movedEmiIds: number[] = orderEmis.map((e: any) => Number(e.emi_id));
+        await prisma.customer_emi.updateMany({
+          where: { order_id: orderIdNum },
+          data: {
+            customer_id: newCustId,
+          },
+        });
+
+        // 5b. TRANSFER DUES linked to those EMI records
+        if (movedEmiIds.length > 0) {
+          const emiIdsStr = movedEmiIds.join(',');
+          await prisma.$executeRawUnsafe(
+            `UPDATE customer_dues SET customer_id = ? WHERE emi_id IN (${emiIdsStr})`,
+            newCustId
+          );
+        }
+
+        // 5c. Apply edited payment details (if provided) to the transferred EMI
+        const hasPaymentUpdate =
+          customer_payment_mode !== undefined ||
+          customer_paid_amount !== undefined ||
+          customer_unpaid_amount !== undefined;
+        if (hasPaymentUpdate && movedEmiIds.length > 0) {
+          const proofFile = (req as any).file as Express.Multer.File | undefined;
+          const emiRow: any[] = await prisma.$queryRawUnsafe(
+            `SELECT emi_id FROM customer_emi WHERE order_id = ? ORDER BY emi_id DESC LIMIT 1`,
+            orderIdNum
+          );
+          const emiId = Number(emiRow[0]?.emi_id || movedEmiIds[movedEmiIds.length - 1]);
+          let screenshot: string | null = null;
+          if (proofFile) {
+            screenshot = saveEmiProofToDisk(proofFile, emiId).filename;
+          }
+          await prisma.$executeRawUnsafe(
+            `UPDATE customer_emi SET
+             emi_type = COALESCE(?, emi_type),
+             emi_paid_amount = COALESCE(?, emi_paid_amount),
+             emi_unpaid_amount = COALESCE(?, emi_unpaid_amount),
+             second_emi = COALESCE(?, second_emi),
+             emi_due_date = COALESCE(?, emi_due_date),
+             second_emi_due_date = COALESCE(?, second_emi_due_date),
+             payment_screenshot = COALESCE(?, payment_screenshot)
+           WHERE emi_id = ?`,
+            customer_payment_mode !== undefined && customer_payment_mode !== ''
+              ? Number(customer_payment_mode)
+              : null,
+            customer_paid_amount !== undefined && customer_paid_amount !== ''
+              ? Number(customer_paid_amount)
+              : null,
+            customer_unpaid_amount !== undefined && customer_unpaid_amount !== ''
+              ? Number(customer_unpaid_amount)
+              : null,
+            customer_unpaid_amount2 !== undefined && customer_unpaid_amount2 !== ''
+              ? Number(customer_unpaid_amount2)
+              : null,
+            customer_due_date ? String(customer_due_date) : null,
+            customer_due_date2 ? String(customer_due_date2) : null,
+            screenshot,
+            emiId
+          );
+        }
+      }
+
+      // 6. Handle Coupon if applied
+      if (apply_coupon) {
+        const couponRecord = await prisma.coupons.findFirst({
+          where: { coupon_name: apply_coupon },
+        });
+        if (couponRecord) {
+          const remaining = Math.max(couponRecord.coupon_remaining - 1, 0);
+          await prisma.coupons.update({
+            where: { coupon_id: couponRecord.coupon_id },
+            data: {
+              coupon_remaining: remaining,
+              is_active: remaining === 0 ? 1 : couponRecord.is_active,
+            },
+          });
+        }
+      }
+
+      res.json({
+        success: true,
+        message: 'New Customer account created and order transferred successfully!',
+        data: {
+          new_customer_id: newCustId,
+          lead_id: leadId,
+        },
+      });
+    } catch (error: any) {
+      console.error('Error creating customer from order:', error);
+      res
+        .status(500)
+        .json({ success: false, message: error.message || 'Failed to create customer' });
+    }
   }
-});
+);
 
 // 13g. Manage Customer Action: Edit Sub Customer (EditSubCustomer)
 router.patch('/customers/:id/sub-customer', async (req, res) => {
@@ -5329,42 +5928,68 @@ router.post('/quotations', async (req, res) => {
       client_name,
       total = 1499,
       service_name = 'Tax Advisory Service',
+      created_by,
+      overall_discount = 0,
+      items,
     } = req.body;
     const maxQ = await prisma.quotations.findFirst({
       orderBy: { id: 'desc' },
       select: { id: true },
     });
     const nextQId = (maxQ?.id ? BigInt(maxQ.id) : 1874n) + 1n;
+    const creatorName = String(
+      created_by || (req as any).user?.name || (req as any).user?.email || 'Sales Desk'
+    ).slice(0, 50);
 
     const quotation = await prisma.quotations.create({
       data: {
         id: nextQId,
-        lead_id: BigInt(lead_id),
-        created_by: 'Staff Admin',
+        lead_id: BigInt(Number(lead_id) || 1),
+        created_by: creatorName,
         note: note || `Quotation for ${client_name || 'Client'} - ${service_name}`,
         created_at: new Date(),
         updated_at: new Date(),
       },
     });
 
-    const maxSale = await prisma.sales.findFirst({ orderBy: { id: 'desc' }, select: { id: true } });
-    const nextSaleId = (maxSale?.id ? BigInt(maxSale.id) : 2000n) + 1n;
+    const itemRows =
+      Array.isArray(items) && items.length > 0
+        ? items
+        : [
+            {
+              service_id: null,
+              service_name,
+              description: '',
+              qty: 1,
+              unit_price: Number(total) || 0,
+              discount: 0,
+            },
+          ];
 
-    await prisma.sales
-      .create({
-        data: {
-          id: nextSaleId,
-          quotation_id: nextQId,
-          service_name,
-          qty: 1,
-          price: Number(total),
-          dis: 0,
-          amount: Number(total),
-          created_at: new Date(),
-          updated_at: new Date(),
-        },
-      })
-      .catch(() => null);
+    for (let idx = 0; idx < itemRows.length; idx++) {
+      const it = itemRows[idx];
+      const qty = Math.max(1, Number(it.qty) || 1);
+      const unitPrice = Math.max(0, Number(it.unit_price ?? it.price ?? 0));
+      const disc = Math.max(0, Number(it.discount ?? it.dis ?? 0));
+      const amount = Math.max(0, qty * unitPrice - disc);
+      await prisma.sales
+        .create({
+          data: {
+            quotation_id: nextQId,
+            service_id: it.service_id ? Number(it.service_id) : null,
+            service_name: String(it.service_name || it.serviceName || service_name).slice(0, 255),
+            service_description: it.description || it.service_description || null,
+            qty,
+            price: unitPrice,
+            dis: disc,
+            overall_discount: idx === 0 ? Math.max(0, Number(overall_discount) || 0) : 0,
+            amount,
+            created_at: new Date(),
+            updated_at: new Date(),
+          },
+        })
+        .catch(() => null);
+    }
 
     res.json({
       success: true,
@@ -5380,14 +6005,56 @@ router.post('/quotations', async (req, res) => {
 router.put('/quotations/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { note } = req.body;
+    const { note, overall_discount = 0, items } = req.body;
+    const qId = BigInt(id);
     const updated = await prisma.quotations.update({
-      where: { id: BigInt(id) },
+      where: { id: qId },
       data: { note, updated_at: new Date() },
     });
+    if (Array.isArray(items) && items.length > 0) {
+      await prisma.sales.deleteMany({ where: { quotation_id: qId } }).catch(() => null);
+      for (let idx = 0; idx < items.length; idx++) {
+        const it = items[idx];
+        const qty = Math.max(1, Number(it.qty) || 1);
+        const unitPrice = Math.max(0, Number(it.unit_price ?? it.price ?? 0));
+        const disc = Math.max(0, Number(it.discount ?? it.dis ?? 0));
+        const amount = Math.max(0, qty * unitPrice - disc);
+        await prisma.sales
+          .create({
+            data: {
+              quotation_id: qId,
+              service_id: it.service_id ? Number(it.service_id) : null,
+              service_name: String(it.service_name || it.serviceName || 'Tax Service').slice(
+                0,
+                255
+              ),
+              service_description: it.description || it.service_description || null,
+              qty,
+              price: unitPrice,
+              dis: disc,
+              overall_discount: idx === 0 ? Math.max(0, Number(overall_discount) || 0) : 0,
+              amount,
+              created_at: new Date(),
+              updated_at: new Date(),
+            },
+          })
+          .catch(() => null);
+      }
+    }
     res.json({ success: true, message: 'Quotation updated in DB', data: serializeBigInt(updated) });
   } catch (error) {
     res.status(500).json({ success: false, error: 'Failed to update quotation' });
+  }
+});
+
+router.delete('/quotations/:id', async (req, res) => {
+  try {
+    const qId = BigInt(req.params.id);
+    await prisma.sales.deleteMany({ where: { quotation_id: qId } }).catch(() => null);
+    await prisma.quotations.delete({ where: { id: qId } });
+    res.json({ success: true, message: 'Quotation deleted from DB' });
+  } catch (error) {
+    res.status(500).json({ success: false, error: 'Failed to delete quotation' });
   }
 });
 
@@ -5702,15 +6369,23 @@ const USER_ROLE_MAP: Record<number, string> = {
   15: 'Website Manager',
 };
 
-router.get('/users', async (_req, res) => {
+router.get('/users', async (req, res) => {
   try {
+    const actor = actorFromRequest(req);
     // Use raw SQL with timeout to avoid Prisma ORM hanging on large tables
     const usersPromise = prisma.$queryRaw<any[]>`
       SELECT
-        id, name, email, phone, role_id, position, department,
-        is_active, created_at, permissions
-      FROM staff_users
-      ORDER BY id DESC
+        s.id, s.name, s.email, s.phone, s.role_id, s.position, s.department,
+        s.is_active, s.created_at, s.permissions,
+        CASE
+          WHEN u.last_login_at IS NOT NULL AND (s.last_login_at IS NULL OR u.last_login_at > s.last_login_at)
+            THEN u.last_login_at
+          ELSE s.last_login_at
+        END AS last_login_at
+      FROM staff_users s
+      LEFT JOIN users u ON LOWER(u.email) = LOWER(s.email)
+      WHERE s.is_active = 1 AND (u.status IS NULL OR u.status = 1)
+      ORDER BY s.id DESC
       LIMIT 500
     `;
 
@@ -5720,22 +6395,28 @@ router.get('/users', async (_req, res) => {
 
     const users = await Promise.race([usersPromise, timeoutPromise]);
 
-    if (users && Array.isArray(users) && users.length > 0) {
-      const sanitized = users.map((u: any) => ({
-        id: typeof u.id === 'bigint' ? Number(u.id) : u.id,
-        name: u.name || '',
-        email: u.email || '',
-        phone: u.phone || '',
-        role_id: typeof u.role_id === 'bigint' ? Number(u.role_id) : u.role_id || 7,
-        role_name:
-          USER_ROLE_MAP[typeof u.role_id === 'bigint' ? Number(u.role_id) : u.role_id] ||
-          'Staff Employee',
-        position: u.position || '',
-        department: u.department || '',
-        is_active: Boolean(u.is_active),
-        created_at: u.created_at instanceof Date ? u.created_at.toISOString() : u.created_at || '',
-        permissions: u.permissions || null,
-      }));
+    const visibleUsers = (users as any[]).filter((u) => !isHiddenStaff(u.email));
+
+    if (visibleUsers && Array.isArray(visibleUsers) && visibleUsers.length > 0) {
+      const sanitized = visibleUsers.map((u: any) => {
+        const resolvedRoleId =
+          typeof u.role_id === 'bigint' ? Number(u.role_id) : Number(u.role_id) || 7;
+        return {
+          id: typeof u.id === 'bigint' ? Number(u.id) : u.id,
+          name: u.name || '',
+          email: u.email || '',
+          phone: u.phone || '',
+          role_id: resolvedRoleId,
+          role_name: USER_ROLE_MAP[resolvedRoleId] || 'Staff Employee',
+          position: u.position || '',
+          department: u.department || '',
+          is_active: Boolean(u.is_active),
+          created_at:
+            u.created_at instanceof Date ? u.created_at.toISOString() : u.created_at || '',
+          last_login_at: redactLastLogin(actor, resolvedRoleId, u.last_login_at),
+          permissions: u.permissions || null,
+        };
+      });
       return res.json({ success: true, data: sanitized, total: sanitized.length });
     }
   } catch (err: any) {
@@ -5826,11 +6507,12 @@ router.post('/users', async (req, res) => {
     }
     const permsJson =
       permissions && Array.isArray(permissions) ? JSON.stringify(permissions) : null;
+    const passwordHash = await bcrypt.hash(password || 'Password@123', 12);
     const user = await (prisma as any).staff_users.create({
       data: {
         name: name.trim(),
         email: email.toLowerCase().trim(),
-        password_hash: '$2b$12$dummyHashForDevModeUserOnboarding2026',
+        password_hash: passwordHash,
         phone: phone || null,
         role_id: Number(role_id),
         permissions: permsJson,
@@ -5869,7 +6551,7 @@ router.put('/users/:id', async (req, res) => {
       updated_at: new Date(),
     };
     if (permsJson !== undefined) dataToUpdate.permissions = permsJson;
-    if (password) dataToUpdate.password_hash = password;
+    if (password) dataToUpdate.password_hash = await bcrypt.hash(password, 12);
 
     const updated = await (prisma as any).staff_users.update({
       where: { id: Number(id) },
@@ -5950,6 +6632,460 @@ router.get('/attendance', async (_req, res) => {
   }
 });
 
+// Employees directory — `users` table is the source of truth.
+// user_type is the role code: 1=SA,2=Admin,3=Sales Mgr,4=Ops Mgr,5=Franchise Mgr,
+// 6=Sales Emp,7=Ops Emp,8=Franchise Partner,9=Ops Asst,10=Consultation,11=Mktg Mgr.
+// staff_users rows whose email is not in `users` are appended (role_id mapped to user_type).
+const USER_TYPE_LABELS: Record<number, string> = {
+  1: 'Super Admin',
+  2: 'Admin',
+  3: 'Sales Manager',
+  4: 'Operations Manager',
+  5: 'Franchise Manager',
+  6: 'Sales Employee',
+  7: 'Operations Employee',
+  8: 'Franchise Partner',
+  9: 'Operations Assistant',
+  10: 'Consultation',
+  11: 'Marketing Manager',
+  12: 'HR Manager',
+};
+// staff_users.role_id -> users.user_type (legacyUserType from rbac catalog)
+const STAFF_ROLE_TO_USER_TYPE: Record<number, number> = {
+  1: 1,
+  2: 2,
+  3: 4,
+  4: 3,
+  5: 11,
+  6: 5,
+  7: 6,
+  8: 7,
+  10: 8,
+  11: 10,
+  12: 9,
+  14: 12,
+};
+
+router.get('/users-directory', async (_req, res) => {
+  try {
+    const usersRows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT u.id, u.username AS name, u.email, u.contact AS phone, u.user_type,
+              u.status, u.is_online, u.password AS user_password,
+              DATE_FORMAT(u.user_date,'%Y-%m-%d') AS created_at,
+              u.last_login_at,
+              s.id AS staff_user_id, s.role_id AS staff_role_id,
+              s.is_active AS staff_is_active, s.permissions AS staff_permissions,
+              s.position AS staff_position, s.department AS staff_department,
+              s.password_hash AS staff_password_hash
+       FROM users u
+       LEFT JOIN staff_users s ON LOWER(s.email) = LOWER(u.email)
+       ORDER BY u.id DESC
+       LIMIT 3000`
+    );
+    const staffOnlyRows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT s.id, s.name, s.email, s.phone, s.role_id, s.is_active, s.is_online,
+              s.password_hash, s.permissions, s.position, s.department,
+              DATE_FORMAT(s.created_at,'%Y-%m-%d') AS created_at, s.last_login_at
+       FROM staff_users s
+       WHERE NOT EXISTS (SELECT 1 FROM users u WHERE LOWER(u.email) = LOWER(s.email))
+       ORDER BY s.id DESC
+       LIMIT 3000`
+    );
+
+    const roleOverrides = new Map<string, number>();
+    if (await hasTable('rbac_user_access')) {
+      const accessRows = (await prisma
+        .$queryRawUnsafe(`SELECT user_source, user_id, role_id FROM rbac_user_access`)
+        .catch(() => [] as any[])) as any[];
+      for (const row of accessRows) {
+        const roleId = Number(row.role_id);
+        if (ROLE_BY_ID.has(roleId)) {
+          roleOverrides.set(`${row.user_source}:${Number(row.user_id)}`, roleId);
+        }
+      }
+    }
+    // Roles with no legacy users.user_type cannot be stored on the users row.
+    // Manage Employees saves them on staff_users.role_id, so the list must read that.
+    const staffOnlyRole = (roleId: number | null) => {
+      if (!roleId) return null;
+      const role = ROLE_BY_ID.get(roleId);
+      return role && role.legacyUserType === null ? roleId : null;
+    };
+
+    const fromUsers = usersRows.map((u) => {
+      const ut = Number(u.user_type);
+      const staffRid = u.staff_role_id ? Number(u.staff_role_id) : null;
+      const overrideRole = roleOverrides.get(`users:${Number(u.id)}`) ?? null;
+      const assignedRoleId = overrideRole ?? staffOnlyRole(staffRid);
+      return {
+        source: 'users',
+        id: Number(u.id),
+        staff_user_id: u.staff_user_id ? Number(u.staff_user_id) : null,
+        name: u.name || u.email || `User #${u.id}`,
+        email: u.email || '',
+        phone: u.phone || '',
+        user_type: ut,
+        role_name: assignedRoleId
+          ? USER_ROLE_MAP[assignedRoleId] || USER_TYPE_LABELS[ut] || 'Staff'
+          : USER_TYPE_LABELS[ut] || 'Staff',
+        staff_role_id: assignedRoleId ?? staffRid,
+        assigned_role_id: assignedRoleId,
+        department: u.staff_department || '',
+        position: u.staff_position || '',
+        permissions: u.staff_permissions || null,
+        // users.password is stored plaintext (legacy convention) — surface it so
+        // the directory can show/edit it. staff_users twin hash stays hidden.
+        password: u.user_password || null,
+        is_active:
+          Number(u.status) === 1 && (u.staff_is_active === null || Number(u.staff_is_active) === 1),
+        is_online: Number(u.is_online) === 1,
+        created_at: u.created_at || '',
+        last_login_at: u.last_login_at
+          ? u.last_login_at instanceof Date
+            ? u.last_login_at.toISOString()
+            : String(u.last_login_at)
+          : null,
+      };
+    });
+    const fromStaffOnly = staffOnlyRows.map((s) => {
+      const storedRid = Number(s.role_id);
+      const overrideRole = roleOverrides.get(`staff_users:${Number(s.id)}`) ?? null;
+      const rid = overrideRole ?? storedRid;
+      const assignedRoleId = overrideRole;
+      return {
+        source: 'staff_users',
+        id: Number(s.id),
+        staff_user_id: Number(s.id),
+        name: s.name || s.email || `Staff #${s.id}`,
+        email: s.email || '',
+        phone: s.phone || '',
+        user_type: STAFF_ROLE_TO_USER_TYPE[rid] ?? null,
+        role_name: USER_ROLE_MAP[rid] || 'Staff Employee',
+        staff_role_id: rid,
+        assigned_role_id: assignedRoleId,
+        department: s.department || '',
+        position: s.position || '',
+        permissions: s.permissions || null,
+        // Only surface plaintext passwords — bcrypt hashes are never shown
+        password:
+          s.password_hash && !String(s.password_hash).startsWith('$2')
+            ? String(s.password_hash)
+            : null,
+        is_active: Number(s.is_active) === 1,
+        is_online: Number(s.is_online) === 1,
+        created_at: s.created_at || '',
+        last_login_at: s.last_login_at
+          ? s.last_login_at instanceof Date
+            ? s.last_login_at.toISOString()
+            : String(s.last_login_at)
+          : null,
+      };
+    });
+
+    const directoryRows = [...fromUsers, ...fromStaffOnly].filter((u) => !isHiddenStaff(u.email));
+
+    res.json({
+      success: true,
+      data: serializeBigInt(directoryRows),
+      total: directoryRows.length,
+    });
+  } catch (error: any) {
+    console.error('Error fetching users directory:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch employees directory' });
+  }
+});
+
+// Activate / deactivate an employee. Updates BOTH tables for the same email so
+// users-table logins and staff_users records stay in sync. Inactive staff stay
+// in the DB and on their past records — they only drop out of pickers.
+router.post('/directory-status', async (req, res) => {
+  try {
+    const { source, id, active } = req.body || {};
+    const flag = active ? 1 : 0;
+    if (!['users', 'staff_users'].includes(source) || !id) {
+      return res.status(400).json({ success: false, error: 'source and id are required' });
+    }
+
+    let email = '';
+    if (source === 'users') {
+      const rows: any[] = await prisma.$queryRawUnsafe(
+        `SELECT email FROM users WHERE id = ? LIMIT 1`,
+        Number(id)
+      );
+      email = String(rows[0]?.email || '');
+      await prisma.$queryRawUnsafe(
+        `UPDATE users SET status = ?, updated_at = NOW() WHERE id = ?`,
+        flag,
+        Number(id)
+      );
+    } else {
+      const rows: any[] = await prisma.$queryRawUnsafe(
+        `SELECT email FROM staff_users WHERE id = ? LIMIT 1`,
+        Number(id)
+      );
+      email = String(rows[0]?.email || '');
+      await prisma.$queryRawUnsafe(
+        `UPDATE staff_users SET is_active = ?, updated_at = NOW() WHERE id = ?`,
+        flag,
+        Number(id)
+      );
+    }
+    // Keep the twin row (same email in the other table) in sync
+    if (email) {
+      await prisma
+        .$queryRawUnsafe(
+          source === 'users'
+            ? `UPDATE staff_users SET is_active = ?, updated_at = NOW() WHERE LOWER(email) = LOWER(?)`
+            : `UPDATE users SET status = ?, updated_at = NOW() WHERE LOWER(email) = LOWER(?)`,
+          flag,
+          email
+        )
+        .catch(() => null);
+    }
+    res.json({ success: true, message: active ? 'Employee activated' : 'Employee deactivated' });
+  } catch (error: any) {
+    console.error('Error updating directory status:', error);
+    res.status(500).json({ success: false, error: 'Failed to update employee status' });
+  }
+});
+
+// Edit any directory row — works on `users` and `staff_users`, keeps the
+// email-matched twin row in sync so pickers and logins stay consistent.
+
+async function syncAssignedRole(opts: {
+  roleId: number;
+  staffId: number | null;
+  usersId: number | null;
+  actorId: number | null;
+}) {
+  const roleId = Number(opts.roleId);
+  if (!ROLE_BY_ID.has(roleId)) return;
+  if (opts.staffId) {
+    await prisma
+      .$executeRawUnsafe(
+        `UPDATE staff_users SET role_id = ?, roles = ?, updated_at = NOW(3) WHERE id = ?`,
+        roleId,
+        JSON.stringify([roleId]),
+        opts.staffId
+      )
+      .catch(() => null);
+    await prisma
+      .$executeRawUnsafe(`DELETE FROM staff_user_roles WHERE user_id = ?`, opts.staffId)
+      .catch(() => null);
+    await prisma
+      .$executeRawUnsafe(
+        `INSERT INTO staff_user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, NOW(3))`,
+        opts.staffId,
+        roleId,
+        opts.actorId
+      )
+      .catch(() => null);
+  }
+  const role = ROLE_BY_ID.get(roleId);
+  if (opts.usersId && role && role.legacyUserType !== null) {
+    await prisma
+      .$executeRawUnsafe(
+        `UPDATE users SET user_type = ?, updated_at = NOW() WHERE id = ?`,
+        role.legacyUserType,
+        opts.usersId
+      )
+      .catch(() => null);
+  }
+  if (await hasTable('rbac_user_access')) {
+    const source = opts.usersId ? 'users' : 'staff_users';
+    const id = opts.usersId ?? opts.staffId;
+    if (id) {
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO rbac_user_access (user_source, user_id, role_id, updated_by) VALUES (?,?,?,?)
+         ON DUPLICATE KEY UPDATE role_id = VALUES(role_id), updated_by = VALUES(updated_by)`,
+        source,
+        id,
+        roleId,
+        opts.actorId
+      );
+      invalidateAccess(source as 'users' | 'staff_users', id);
+    }
+    if (opts.staffId && opts.usersId) {
+      invalidateAccess('staff_users', opts.staffId);
+    }
+  }
+}
+
+router.put('/directory/:source/:id', async (req, res) => {
+  try {
+    const { source, id } = req.params;
+    if (!['users', 'staff_users'].includes(source)) {
+      return res.status(400).json({ success: false, error: 'Invalid source' });
+    }
+    const { name, email, phone, password, role_id, position, permissions } = req.body || {};
+    if (!name || !email) {
+      return res.status(400).json({ success: false, error: 'Name and email are required' });
+    }
+    const rid = Number(id);
+    const cleanEmail = String(email).toLowerCase().trim();
+    const permsJson =
+      permissions && Array.isArray(permissions) ? JSON.stringify(permissions) : undefined;
+
+    // Resolve the row's current email BEFORE the update (email may change)
+    const selfRows: any[] = await prisma.$queryRawUnsafe(
+      source === 'users'
+        ? `SELECT email FROM users WHERE id = ? LIMIT 1`
+        : `SELECT email FROM staff_users WHERE id = ? LIMIT 1`,
+      rid
+    );
+    const oldEmail = String(selfRows[0]?.email || '');
+
+    if (source === 'users') {
+      await prisma.$queryRawUnsafe(
+        `UPDATE users SET username = ?, email = ?, contact = ?, ${password ? 'password = ?,' : ''} updated_at = NOW() WHERE id = ?`,
+        ...(password
+          ? [String(name), cleanEmail, String(phone || ''), String(password), rid]
+          : [String(name), cleanEmail, String(phone || ''), rid])
+      );
+      // Sync staff_users twin (matched by old OR new email)
+      const staffUpdate = (await prisma
+        .$queryRawUnsafe(
+          `SELECT id FROM staff_users WHERE LOWER(email) IN (LOWER(?), LOWER(?)) LIMIT 1`,
+          oldEmail,
+          cleanEmail
+        )
+        .catch(() => [])) as any[];
+      if (staffUpdate[0]?.id) {
+        const suId = Number(staffUpdate[0].id);
+        const fields: string[] = ['name = ?', 'email = ?', 'phone = ?', 'updated_at = NOW()'];
+        const vals: any[] = [String(name), cleanEmail, String(phone || '')];
+        if (role_id) {
+          fields.push('role_id = ?');
+          vals.push(Number(role_id));
+        }
+        if (position) {
+          fields.push('position = ?');
+          vals.push(String(position));
+        }
+        if (permsJson !== undefined) {
+          fields.push('permissions = ?');
+          vals.push(permsJson);
+        }
+        if (password) {
+          fields.push('password_hash = ?');
+          vals.push(await bcrypt.hash(String(password), 12));
+        }
+        vals.push(suId);
+        await prisma
+          .$queryRawUnsafe(`UPDATE staff_users SET ${fields.join(', ')} WHERE id = ?`, ...vals)
+          .catch(() => null);
+      }
+    } else {
+      const fields: string[] = ['name = ?', 'email = ?', 'phone = ?', 'updated_at = NOW()'];
+      const vals: any[] = [String(name), cleanEmail, String(phone || '')];
+      if (role_id) {
+        fields.push('role_id = ?');
+        vals.push(Number(role_id));
+      }
+      if (position) {
+        fields.push('position = ?');
+        vals.push(String(position));
+      }
+      if (permsJson !== undefined) {
+        fields.push('permissions = ?');
+        vals.push(permsJson);
+      }
+      if (password) {
+        fields.push('password_hash = ?');
+        vals.push(await bcrypt.hash(String(password), 12));
+      }
+      vals.push(rid);
+      await prisma.$queryRawUnsafe(
+        `UPDATE staff_users SET ${fields.join(', ')} WHERE id = ?`,
+        ...vals
+      );
+      // Sync users twin by old OR new email
+      await prisma
+        .$queryRawUnsafe(
+          `UPDATE users SET username = ?, email = ?, contact = ?, ${password ? 'password = ?,' : ''} updated_at = NOW()
+           WHERE LOWER(email) IN (LOWER(?), LOWER(?))`,
+          ...(password
+            ? [
+                String(name),
+                cleanEmail,
+                String(phone || ''),
+                String(password),
+                oldEmail,
+                cleanEmail,
+              ]
+            : [String(name), cleanEmail, String(phone || ''), oldEmail, cleanEmail])
+        )
+        .catch(() => null);
+    }
+    if (role_id && ROLE_BY_ID.has(Number(role_id))) {
+      const staffRows = (await prisma
+        .$queryRawUnsafe(
+          `SELECT id FROM staff_users WHERE LOWER(email) IN (LOWER(?), LOWER(?)) LIMIT 1`,
+          oldEmail,
+          cleanEmail
+        )
+        .catch(() => [] as any[])) as any[];
+      const userRows = (await prisma
+        .$queryRawUnsafe(
+          `SELECT id FROM users WHERE LOWER(email) IN (LOWER(?), LOWER(?)) LIMIT 1`,
+          oldEmail,
+          cleanEmail
+        )
+        .catch(() => [] as any[])) as any[];
+      const actorId = Number((req as any).user?.user_id) || null;
+      await syncAssignedRole({
+        roleId: Number(role_id),
+        staffId: staffRows[0]?.id ? Number(staffRows[0].id) : source === 'staff_users' ? rid : null,
+        usersId: userRows[0]?.id ? Number(userRows[0].id) : source === 'users' ? rid : null,
+        actorId,
+      });
+    }
+    res.json({ success: true, message: 'Employee updated successfully' });
+  } catch (error: any) {
+    console.error('Error updating directory employee:', error);
+    res.status(500).json({ success: false, error: 'Failed to update employee' });
+  }
+});
+
+// Delete any directory row — removes the row AND its email-matched twin so the
+// person disappears from both tables at once.
+router.delete('/directory/:source/:id', async (req, res) => {
+  try {
+    const { source, id } = req.params;
+    if (!['users', 'staff_users'].includes(source)) {
+      return res.status(400).json({ success: false, error: 'Invalid source' });
+    }
+    const rid = Number(id);
+    const selfRows: any[] = await prisma.$queryRawUnsafe(
+      source === 'users'
+        ? `SELECT email FROM users WHERE id = ? LIMIT 1`
+        : `SELECT email FROM staff_users WHERE id = ? LIMIT 1`,
+      rid
+    );
+    const email = String(selfRows[0]?.email || '');
+
+    if (source === 'users') {
+      await prisma.$queryRawUnsafe(`DELETE FROM users WHERE id = ?`, rid);
+      if (email) {
+        await prisma
+          .$queryRawUnsafe(`DELETE FROM staff_users WHERE LOWER(email) = LOWER(?)`, email)
+          .catch(() => null);
+      }
+    } else {
+      await prisma.$queryRawUnsafe(`DELETE FROM staff_users WHERE id = ?`, rid);
+      if (email) {
+        await prisma
+          .$queryRawUnsafe(`DELETE FROM users WHERE LOWER(email) = LOWER(?)`, email)
+          .catch(() => null);
+      }
+    }
+    res.json({ success: true, message: 'Employee deleted successfully' });
+  } catch (error: any) {
+    console.error('Error deleting directory employee:', error);
+    res.status(500).json({ success: false, error: 'Failed to delete employee' });
+  }
+});
+
 router.get('/payroll', (_req, res) => {
   res.json({
     success: true,
@@ -5960,6 +7096,75 @@ router.get('/payroll', (_req, res) => {
       disbursementDate: '1st of month',
     },
   });
+});
+
+// Accounts ledger — real collections & outstanding from customer_dues / orders
+router.get('/accounts/summary', async (_req, res) => {
+  try {
+    const [row]: any[] = await prisma.$queryRawUnsafe(`
+      SELECT
+        (SELECT COALESCE(SUM(cd.paid_amount),0) FROM customer_dues cd
+          WHERE cd.date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')) AS collections_this_month,
+        (SELECT COALESCE(SUM(cd.unpaid_amount),0) FROM customer_dues cd
+          WHERE cd.unpaid_amount > 0) AS outstanding_dues,
+        (SELECT COUNT(*) FROM customer_dues cd
+          WHERE cd.date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')) AS payments_this_month,
+        (SELECT COUNT(*) FROM orders o WHERE o.payment_status = 1) AS paid_orders,
+        (SELECT COUNT(*) FROM orders o WHERE o.payment_status <> 1) AS pending_orders,
+        (SELECT COALESCE(SUM(o.total_amount),0) FROM orders o WHERE o.payment_status = 1) AS total_collected,
+        (SELECT COALESCE(SUM(o.total_amount),0) FROM orders o WHERE o.payment_status <> 1) AS total_pending
+    `);
+    res.json({ success: true, data: serializeBigInt(row || {}) });
+  } catch (error: any) {
+    console.error('Error fetching accounts summary:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch accounts summary' });
+  }
+});
+
+// Consultation appointments — real data from appointments table
+router.get('/consultations', async (req, res) => {
+  try {
+    const limit = Math.min(Number(req.query.limit) || 50, 200);
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT id, name, email, mobile, city, message, ap_date, ap_time, ap_mode,
+              is_complete, payment_status, amount, conduct_by, date
+       FROM appointments
+       WHERE is_delete = 0
+       ORDER BY ap_date DESC, ap_time DESC, id DESC
+       LIMIT ?`,
+      limit
+    );
+    res.json({ success: true, data: serializeBigInt(rows) });
+  } catch (error: any) {
+    console.error('Error fetching consultations:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch consultations' });
+  }
+});
+
+router.get('/accounts/collections', async (req, res) => {
+  try {
+    const limit = Math.min(Number(req.query.limit) || 20, 100);
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT cd.cd_id AS id, cd.paid_amount, cd.unpaid_amount, cd.is_approve,
+              cd.date, cd.payment_screenshot,
+              c.name AS customer_name, c.contact AS customer_contact,
+              o.id AS order_id, o.company_name, o.total_amount AS order_amount,
+              o.payment_status, s.service_name
+       FROM customer_dues cd
+       LEFT JOIN customers c ON c.id = cd.customer_id
+       LEFT JOIN customer_emi ce ON ce.emi_id = cd.emi_id
+       LEFT JOIN orders o ON o.id = ce.order_id
+       LEFT JOIN combo_packages cp ON cp.cp_id = o.package_id
+       LEFT JOIN services s ON s.service_id = cp.cp_title
+       ORDER BY cd.cd_id DESC
+       LIMIT ?`,
+      limit
+    );
+    res.json({ success: true, data: serializeBigInt(rows) });
+  } catch (error: any) {
+    console.error('Error fetching collections:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch collections' });
+  }
 });
 
 // 4.14.24 & 4.14.25: Field Staff Locations (read-only parity with LocationController)
@@ -6253,23 +7458,25 @@ router.get('/sub-brands/leads', async (_req, res) => {
           id: l.id,
           name: l.name,
           service: l.service ? `FPC Package #${l.service}` : 'Farmer Producer Co. Registration',
-          location: `${l.city || 'Pune'}, ${l.state || 'Maharashtra'}`,
+          location: `${l.city || '—'}, ${l.state || '—'}`,
           contact: l.contact,
           email: l.email,
-          status: l.lead_type === 1 ? 'Govt Filing In Progress' : 'Inquiry Received',
-          value: l.quoted_price ? `₹${l.quoted_price.toLocaleString()}` : '₹24,999',
-          date: l.date?.toISOString().split('T')[0] || '2026-09-01',
+          status: l.lead_type === 1 ? 'In Progress' : 'New Inquiry',
+          quoted_price: l.quoted_price ?? null,
+          value: l.quoted_price ? `₹${l.quoted_price.toLocaleString()}` : '—',
+          date: l.date?.toISOString().split('T')[0] || '—',
         })),
         sahakar: sahakar.map((l) => ({
           id: l.id,
           name: l.name,
           service: l.service ? `PACS Service #${l.service}` : 'Credit Co-operative Audit',
-          location: `${l.city || 'Kolhapur'}, ${l.state || 'Maharashtra'}`,
+          location: `${l.city || '—'}, ${l.state || '—'}`,
           contact: l.contact,
           email: l.email,
-          status: l.lead_type === 1 ? 'Audit In Progress' : 'Documentation Stage',
-          value: l.quoted_price ? `₹${l.quoted_price.toLocaleString()}` : '₹35,000',
-          date: l.date?.toISOString().split('T')[0] || '2026-09-01',
+          status: l.lead_type === 1 ? 'In Progress' : 'New Inquiry',
+          quoted_price: l.quoted_price ?? null,
+          value: l.quoted_price ? `₹${l.quoted_price.toLocaleString()}` : '—',
+          date: l.date?.toISOString().split('T')[0] || '—',
         })),
       },
     });
@@ -6821,9 +8028,11 @@ router.get('/operation-staff', async (_req, res) => {
       ORDER BY username ASC
     `;
 
+    const visible = (opsStaff as any[]).filter((u) => !isHiddenStaff(u.email));
+
     res.json({
       success: true,
-      data: serializeBigInt(opsStaff),
+      data: serializeBigInt(visible),
     });
   } catch (error) {
     console.error('Error fetching operation staff:', error);
@@ -6942,55 +8151,63 @@ router.get('/franchise-manager-dashboard-stats', async (_req, res) => {
     const taskStats = await prisma.$queryRawUnsafe<any[]>(
       `SELECT 
         COUNT(*) as totalTasks,
-        SUM(CASE WHEN ot.status = 1 THEN 1 ELSE 0 END) as notstarted,
-        SUM(CASE WHEN ot.status = 2 THEN 1 ELSE 0 END) as wip,
-        SUM(CASE WHEN ot.status = 3 THEN 1 ELSE 0 END) as pendingfromclient,
-        SUM(CASE WHEN ot.status = 4 THEN 1 ELSE 0 END) as invoiced,
-        SUM(CASE WHEN ot.status = 8 THEN 1 ELSE 0 END) as paymentpending,
-        SUM(CASE WHEN ot.status = 5 THEN 1 ELSE 0 END) as completed,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 1 THEN 1 ELSE 0 END) as notstarted,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 2 THEN 1 ELSE 0 END) as wip,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 3 THEN 1 ELSE 0 END) as pendingfromclient,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 4 THEN 1 ELSE 0 END) as invoiced,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 8 THEN 1 ELSE 0 END) as paymentpending,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 5 THEN 1 ELSE 0 END) as completed,
         SUM(CASE WHEN ta.assign_to IS NULL THEN 1 ELSE 0 END) as notassign
        FROM operation_tasks ot
        LEFT JOIN task_assign ta ON ta.task_id = ot.task_id`
     );
 
     // Get recent services
-    const recentServices = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT c.name, s.service_name, ot.status, ot.work, ot.date
-       FROM operation_tasks ot
-       LEFT JOIN customers c ON c.id = ot.cust_id
-       LEFT JOIN services s ON s.service_id = ot.service_id
-       ORDER BY ot.date DESC
-       LIMIT 10`
-    );
+    const recentServices = await prisma
+      .$queryRawUnsafe<any[]>(
+        `SELECT c.name, s.service_name, COALESCE(ta.actual_task_status, ot.original_task_status) as status, ot.task_name as work, ot.updated_at as date
+         FROM operation_tasks ot
+         LEFT JOIN task_assign ta ON ta.task_id = ot.task_id
+         LEFT JOIN customers c ON c.id = ot.cust_id
+         LEFT JOIN services s ON s.service_id = ot.service_id
+         ORDER BY ot.task_id DESC
+         LIMIT 10`
+      )
+      .catch(() => []);
 
     // Get recent chats
-    const recentChats = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT c.name as customer_name, cc.chat_msg, cc.date, su.name as sender_name
-       FROM customer_chat cc
-       LEFT JOIN customers c ON c.id = cc.customer_id
-       LEFT JOIN staff_users su ON su.id = cc.sender_id
-       ORDER BY cc.date DESC
-       LIMIT 10`
-    );
+    const recentChats = await prisma
+      .$queryRawUnsafe<any[]>(
+        `SELECT COALESCE(c1.name, c2.name, 'Client') as customer_name, cc.chat_msg, cc.date, COALESCE(u.username, 'Staff') as sender_name
+         FROM customer_chatting cc
+         LEFT JOIN customers c1 ON c1.id = cc.chat_from
+         LEFT JOIN customers c2 ON c2.id = cc.chat_to
+         LEFT JOIN users u ON u.id = cc.chat_from
+         ORDER BY cc.chat_id DESC
+         LIMIT 10`
+      )
+      .catch(() => []);
 
     // Get recent support tickets
-    const recentTickets = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT c.name, st.ticket_msg, st.ticket_answer, st.is_open, st.date
-       FROM support_tickets st
-       LEFT JOIN customers c ON c.id = st.customer_id
-       ORDER BY st.date DESC
-       LIMIT 10`
-    );
+    const recentTickets = await prisma
+      .$queryRawUnsafe<any[]>(
+        `SELECT c.name, st.ticket_msg, st.ticket_answer, st.is_open, st.date
+         FROM customer_tickets st
+         LEFT JOIN customers c ON c.id = st.customer_id
+         ORDER BY st.ticket_id DESC
+         LIMIT 10`
+      )
+      .catch(() => []);
 
     res.json({
       success: true,
-      data: {
-        ...franchiseData[0],
-        ...taskStats[0],
+      data: serializeBigInt({
+        ...(franchiseData[0] || {}),
+        ...(taskStats[0] || {}),
         recent_services: recentServices,
         recent_chats: recentChats,
         recent_tickets: recentTickets,
-      },
+      }),
     });
   } catch (error: any) {
     console.error('Error fetching franchise manager dashboard stats:', error);
@@ -7017,55 +8234,63 @@ router.get('/franchise-employee-dashboard-stats', async (_req, res) => {
     const taskStats = await prisma.$queryRawUnsafe<any[]>(
       `SELECT 
         COUNT(*) as totalTasks,
-        SUM(CASE WHEN ot.status = 1 THEN 1 ELSE 0 END) as notstarted,
-        SUM(CASE WHEN ot.status = 2 THEN 1 ELSE 0 END) as wip,
-        SUM(CASE WHEN ot.status = 3 THEN 1 ELSE 0 END) as pendingfromclient,
-        SUM(CASE WHEN ot.status = 4 THEN 1 ELSE 0 END) as invoiced,
-        SUM(CASE WHEN ot.status = 8 THEN 1 ELSE 0 END) as paymentpending,
-        SUM(CASE WHEN ot.status = 5 THEN 1 ELSE 0 END) as completed,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 1 THEN 1 ELSE 0 END) as notstarted,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 2 THEN 1 ELSE 0 END) as wip,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 3 THEN 1 ELSE 0 END) as pendingfromclient,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 4 THEN 1 ELSE 0 END) as invoiced,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 8 THEN 1 ELSE 0 END) as paymentpending,
+        SUM(CASE WHEN COALESCE(ta.actual_task_status, ot.original_task_status) = 5 THEN 1 ELSE 0 END) as completed,
         SUM(CASE WHEN ta.assign_to IS NULL THEN 1 ELSE 0 END) as notassign
        FROM operation_tasks ot
        LEFT JOIN task_assign ta ON ta.task_id = ot.task_id`
     );
 
     // Get recent services
-    const recentServices = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT c.name, s.service_name, ot.status, ot.work, ot.date
-       FROM operation_tasks ot
-       LEFT JOIN customers c ON c.id = ot.cust_id
-       LEFT JOIN services s ON s.service_id = ot.service_id
-       ORDER BY ot.date DESC
-       LIMIT 10`
-    );
+    const recentServices = await prisma
+      .$queryRawUnsafe<any[]>(
+        `SELECT c.name, s.service_name, COALESCE(ta.actual_task_status, ot.original_task_status) as status, ot.task_name as work, ot.updated_at as date
+         FROM operation_tasks ot
+         LEFT JOIN task_assign ta ON ta.task_id = ot.task_id
+         LEFT JOIN customers c ON c.id = ot.cust_id
+         LEFT JOIN services s ON s.service_id = ot.service_id
+         ORDER BY ot.task_id DESC
+         LIMIT 10`
+      )
+      .catch(() => []);
 
     // Get recent chats
-    const recentChats = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT c.name as customer_name, cc.chat_msg, cc.date, su.name as sender_name
-       FROM customer_chat cc
-       LEFT JOIN customers c ON c.id = cc.customer_id
-       LEFT JOIN staff_users su ON su.id = cc.sender_id
-       ORDER BY cc.date DESC
-       LIMIT 10`
-    );
+    const recentChats = await prisma
+      .$queryRawUnsafe<any[]>(
+        `SELECT COALESCE(c1.name, c2.name, 'Client') as customer_name, cc.chat_msg, cc.date, COALESCE(u.username, 'Staff') as sender_name
+         FROM customer_chatting cc
+         LEFT JOIN customers c1 ON c1.id = cc.chat_from
+         LEFT JOIN customers c2 ON c2.id = cc.chat_to
+         LEFT JOIN users u ON u.id = cc.chat_from
+         ORDER BY cc.chat_id DESC
+         LIMIT 10`
+      )
+      .catch(() => []);
 
     // Get recent support tickets
-    const recentTickets = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT c.name, st.ticket_msg, st.ticket_answer, st.is_open, st.date
-       FROM support_tickets st
-       LEFT JOIN customers c ON c.id = st.customer_id
-       ORDER BY st.date DESC
-       LIMIT 10`
-    );
+    const recentTickets = await prisma
+      .$queryRawUnsafe<any[]>(
+        `SELECT c.name, st.ticket_msg, st.ticket_answer, st.is_open, st.date
+         FROM customer_tickets st
+         LEFT JOIN customers c ON c.id = st.customer_id
+         ORDER BY st.ticket_id DESC
+         LIMIT 10`
+      )
+      .catch(() => []);
 
     res.json({
       success: true,
-      data: {
-        ...franchiseData[0],
-        ...taskStats[0],
+      data: serializeBigInt({
+        ...(franchiseData[0] || {}),
+        ...(taskStats[0] || {}),
         recent_services: recentServices,
         recent_chats: recentChats,
         recent_tickets: recentTickets,
-      },
+      }),
     });
   } catch (error: any) {
     console.error('Error fetching franchise employee dashboard stats:', error);
@@ -7076,10 +8301,13 @@ router.get('/franchise-employee-dashboard-stats', async (_req, res) => {
 // 17. Franchise Partners Orders
 router.get('/franchise-partners-orders', async (req, res) => {
   try {
-    const userId = (req as any).staffUser?.id;
-    const userType = (req as any).staffUser?.role_id;
+    const userId = req.user?.user_id ?? (req as any).staffUser?.id;
+    const isPartner =
+      req.user?.role_name === 'franchise_partner' ||
+      req.user?.role_id === 10 ||
+      (req as any).staffUser?.role_id === 8;
 
-    console.log('Franchise Partners Orders - User ID:', userId, 'User Type:', userType);
+    console.log('Franchise Partners Orders - User ID:', userId, 'isPartner:', isPartner);
 
     let sql = `
       SELECT
@@ -7118,10 +8346,10 @@ router.get('/franchise-partners-orders', async (req, res) => {
 
     const params: any[] = [];
 
-    // Franchise Employee (role 8) - sirf apne customers
-    if (userType === 8) {
+    // Franchise Employee (franchise_partner) - sirf apne customers
+    if (isPartner && userId) {
       sql += ' AND c.added_by = ?';
-      params.push(userId);
+      params.push(Number(userId));
     }
     // Franchise Manager (role 5) - saare partner orders
 
@@ -7141,6 +8369,2308 @@ router.get('/franchise-partners-orders', async (req, res) => {
   } catch (error: any) {
     console.error('Error fetching franchise partners orders:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch orders' });
+  }
+});
+
+// Order payment records (EMI + dues with proof filenames) — FM approve modal
+router.get('/franchise-order-payments', async (req, res) => {
+  try {
+    const orderId = Number(req.query.order_id);
+    if (!orderId) return res.status(400).json({ success: false, error: 'order_id required' });
+
+    const emis: any[] = await prisma.$queryRawUnsafe(
+      `SELECT emi_id, emi_type, emi_total_amount, emi_paid_amount, emi_unpaid_amount,
+              emi_due_date, emi_comment, payment_screenshot, date
+       FROM customer_emi WHERE order_id = ? ORDER BY emi_id DESC`,
+      orderId
+    );
+    const dues: any[] = await prisma.$queryRawUnsafe(
+      `SELECT cd.cd_id, cd.emi_id, cd.customer_id, cd.paid_amount, cd.unpaid_amount,
+              cd.payment_screenshot, cd.is_approve, cd.added_by, cd.date
+       FROM customer_dues cd
+       INNER JOIN customer_emi ce ON cd.emi_id = ce.emi_id
+       WHERE ce.order_id = ?
+       ORDER BY cd.cd_id DESC`,
+      orderId
+    );
+    res.json({ success: true, data: serializeBigInt({ emis, dues }) });
+  } catch (error: any) {
+    console.error('Error fetching order payments:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch payments' });
+  }
+});
+
+// Approve / reject partner order — old FMController::ApproveCustomer
+router.post('/franchise-approve-order', async (req, res) => {
+  try {
+    const customerId = Number(req.body?.customer_id);
+    const action = String(req.body?.action || '');
+    if (!customerId) return res.status(400).json({ success: false, error: 'customer_id required' });
+
+    const status = action === 'approve' ? 1 : action === 'reject' ? 2 : 0;
+    if (status === 0) return res.status(400).json({ success: false, error: 'Invalid action' });
+
+    await prisma.$executeRawUnsafe(
+      `UPDATE customers SET is_approve = ? WHERE id = ?`,
+      status,
+      customerId
+    );
+    res.json({
+      success: true,
+      message: status === 1 ? 'Order approved successfully' : 'Order rejected',
+    });
+  } catch (error: any) {
+    console.error('Error approving order:', error);
+    res.status(500).json({ success: false, error: 'Failed to update order status' });
+  }
+});
+
+// Franchise Inquiries - Customer & Partner Inquiries
+router.get('/franchise-inquiries', async (req, res) => {
+  try {
+    const { page = 1, limit = 20, search = '' } = req.query;
+    const offset = (Number(page) - 1) * Number(limit);
+
+    let sql = `
+      SELECT 
+        ci.inq_id,
+        CASE 
+          WHEN u.user_type = 8 THEN COALESCE(u.username, 'NA')
+          ELSE COALESCE(c.name, 'NA')
+        END AS name,
+        CASE 
+          WHEN u.user_type = 8 THEN COALESCE(u.email, 'NA')
+          ELSE COALESCE(c.email, 'NA')
+        END AS email,
+        CASE 
+          WHEN u.user_type = 8 THEN COALESCE(u.contact, 'NA')
+          ELSE COALESCE(c.contact, 'NA')
+        END AS contact,
+        CASE 
+          WHEN u.user_type = 8 THEN 'NA'
+          ELSE COALESCE(c.state, 'NA')
+        END AS state,
+        CASE 
+          WHEN u.user_type = 8 THEN 'NA'
+          ELSE COALESCE(c.city, 'NA')
+        END AS city,
+        COALESCE(s.service_name, 'NA') AS service_name,
+        ci.cust_query,
+        CASE 
+          WHEN u.user_type = 8 THEN 'Franchise Partner'
+          ELSE 'Customer'
+        END AS inquire_by,
+        ci.inq_date
+      FROM customer_inquiries AS ci
+      LEFT JOIN customers AS c ON ci.cust_id = c.id
+      LEFT JOIN services AS s ON ci.service_id = s.service_id
+      LEFT JOIN users AS u ON ci.cust_id = u.id
+      WHERE 1=1
+    `;
+    const params: any[] = [];
+
+    if (search) {
+      sql += ` AND (c.name LIKE ? OR c.email LIKE ? OR c.contact LIKE ? OR ci.cust_query LIKE ?)`;
+      const searchTerm = `%${search}%`;
+      params.push(searchTerm, searchTerm, searchTerm, searchTerm);
+    }
+
+    sql += ` ORDER BY ci.inq_id DESC LIMIT ? OFFSET ?`;
+    params.push(Number(limit), offset);
+
+    const inquiries: any[] = await prisma.$queryRawUnsafe(sql, ...params);
+
+    // Get total count
+    let countSql = `SELECT COUNT(*) as total FROM customer_inquiries ci LEFT JOIN customers c ON ci.cust_id = c.id WHERE 1=1`;
+    const countParams: any[] = [];
+    if (search) {
+      countSql += ` AND (c.name LIKE ? OR c.email LIKE ? OR c.contact LIKE ? OR ci.cust_query LIKE ?)`;
+      const searchTerm = `%${search}%`;
+      countParams.push(searchTerm, searchTerm, searchTerm, searchTerm);
+    }
+    const countResult: any[] = await prisma.$queryRawUnsafe(countSql, ...countParams);
+    const total = Number(countResult[0]?.total || 0);
+
+    res.json({
+      success: true,
+      data: serializeBigInt(inquiries),
+      pagination: {
+        page: Number(page),
+        limit: Number(limit),
+        total,
+        totalPages: Math.ceil(total / Number(limit)),
+      },
+    });
+  } catch (error: any) {
+    console.error('Error fetching franchise inquiries:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch inquiries' });
+  }
+});
+
+// Franchise Partners Leads - Leads added by franchise partners (user_type=8)
+router.get('/franchise-partners-leads', async (req, res) => {
+  try {
+    const { page = 1, limit = 20, search = '', lead_status, partner_id } = req.query;
+    const offset = (Number(page) - 1) * Number(limit);
+
+    let sql = `
+      SELECT 
+        l.id,
+        l.name,
+        l.email,
+        l.contact,
+        l.state,
+        l.city,
+        l.service,
+        l.lead_note,
+        l.added_by,
+        l.is_assign,
+        l.lead_type,
+        l.is_customer,
+        l.is_payment,
+        l.company_id,
+        l.date,
+        l.lead_score,
+        l.quoted_price,
+        la.lead_status,
+        la.assign_date,
+        la.lead_source,
+        u.username AS added_by_name,
+        u.user_type AS added_by_type,
+        COALESCE(s.service_name, sd.service_name, l.service) AS service_name
+      FROM leads AS l
+      LEFT JOIN users AS u ON l.added_by = u.id
+      LEFT JOIN (
+        SELECT la1.* FROM lead_assign la1
+        INNER JOIN (
+          SELECT lead_id, MAX(id) AS max_id FROM lead_assign GROUP BY lead_id
+        ) la2 ON la1.id = la2.max_id
+      ) la ON la.lead_id = l.id
+      LEFT JOIN combo_packages AS cp ON cp.cp_id = l.service
+      LEFT JOIN services AS s ON s.service_id = cp.cp_title
+      LEFT JOIN services AS sd ON sd.service_id = l.service
+      WHERE l.lead_type = 2
+        AND u.user_type = 8
+    `;
+    const params: any[] = [];
+
+    if (partner_id && partner_id !== 'all') {
+      sql += ` AND l.added_by = ?`;
+      params.push(Number(partner_id));
+    }
+
+    if (lead_status && lead_status !== 'all') {
+      sql += ` AND la.lead_status = ?`;
+      params.push(Number(lead_status));
+    }
+
+    if (search) {
+      sql += ` AND (l.name LIKE ? OR l.email LIKE ? OR l.contact LIKE ? OR l.city LIKE ?)`;
+      const searchTerm = `%${search}%`;
+      params.push(searchTerm, searchTerm, searchTerm, searchTerm);
+    }
+
+    sql += ` ORDER BY la.assign_date DESC, l.id DESC LIMIT ? OFFSET ?`;
+    params.push(Number(limit), offset);
+
+    const leads: any[] = await prisma.$queryRawUnsafe(sql, ...params);
+
+    // Fetch latest followup only for the leads on this page (lead_followups is huge)
+    if (leads.length > 0) {
+      const ids = leads.map((l) => Number(l.id));
+      const placeholders = ids.map(() => '?').join(',');
+      const followups: any[] = await prisma.$queryRawUnsafe(
+        `SELECT lf.lead_id, lf.followup_date
+         FROM lead_followups lf
+         INNER JOIN (
+           SELECT lead_id, MAX(id) AS max_id
+           FROM lead_followups
+           WHERE lead_id IN (${placeholders})
+           GROUP BY lead_id
+         ) lf2 ON lf.id = lf2.max_id`,
+        ...ids
+      );
+      const followupMap = new Map(followups.map((f) => [Number(f.lead_id), f.followup_date]));
+      for (const lead of leads) {
+        lead.followup_date = followupMap.get(Number(lead.id)) ?? null;
+      }
+    }
+
+    // Get total count
+    let countSql = `
+      SELECT COUNT(*) as total
+      FROM leads AS l
+      LEFT JOIN users AS u ON l.added_by = u.id
+      LEFT JOIN (
+        SELECT la1.* FROM lead_assign la1
+        INNER JOIN (
+          SELECT lead_id, MAX(id) AS max_id FROM lead_assign GROUP BY lead_id
+        ) la2 ON la1.id = la2.max_id
+      ) la ON la.lead_id = l.id
+      WHERE l.lead_type = 2 AND u.user_type = 8
+    `;
+    const countParams: any[] = [];
+
+    if (partner_id && partner_id !== 'all') {
+      countSql += ` AND l.added_by = ?`;
+      countParams.push(Number(partner_id));
+    }
+
+    if (lead_status && lead_status !== 'all') {
+      countSql += ` AND la.lead_status = ?`;
+      countParams.push(Number(lead_status));
+    }
+
+    if (search) {
+      countSql += ` AND (l.name LIKE ? OR l.email LIKE ? OR l.contact LIKE ? OR l.city LIKE ?)`;
+      const searchTerm = `%${search}%`;
+      countParams.push(searchTerm, searchTerm, searchTerm, searchTerm);
+    }
+
+    const countResult: any[] = await prisma.$queryRawUnsafe(countSql, ...countParams);
+    const total = Number(countResult[0]?.total || 0);
+
+    res.json({
+      success: true,
+      data: serializeBigInt(leads),
+      pagination: {
+        page: Number(page),
+        limit: Number(limit),
+        total,
+        totalPages: Math.ceil(total / Number(limit)),
+      },
+    });
+  } catch (error: any) {
+    console.error('Error fetching franchise partners leads:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch partners leads' });
+  }
+});
+
+// Franchise Partners Leads Stats - same counting logic as old FMController::GetEmpLeadCount
+router.get('/franchise-partners-leads-stats', async (req, res) => {
+  try {
+    const stats = await prisma.$queryRawUnsafe<any[]>(`
+      SELECT
+        (SELECT COUNT(*) FROM leads l JOIN users u ON l.added_by = u.id WHERE u.user_type = 8) AS totalLeads,
+        (SELECT COUNT(*) FROM lead_assign la JOIN leads l ON la.lead_id = l.id JOIN users u ON l.added_by = u.id WHERE u.user_type = 8 AND la.lead_status = 0) AS newLeads,
+        (SELECT COUNT(*) FROM lead_assign la JOIN leads l ON la.lead_id = l.id JOIN users u ON l.added_by = u.id WHERE u.user_type = 8 AND la.lead_status = 1) AS notInterestedLeads,
+        (SELECT COUNT(*) FROM lead_assign la JOIN leads l ON la.lead_id = l.id JOIN users u ON l.added_by = u.id WHERE u.user_type = 8 AND la.lead_status = 2) AS interestedLeads,
+        (SELECT COUNT(*) FROM lead_assign la JOIN leads l ON la.lead_id = l.id JOIN users u ON l.added_by = u.id WHERE u.user_type = 8 AND la.lead_status = 3) AS quotationLeads,
+        (SELECT COUNT(*) FROM lead_assign la JOIN leads l ON la.lead_id = l.id JOIN users u ON l.added_by = u.id WHERE u.user_type = 8 AND la.lead_status = 4) AS hotLeads,
+        (SELECT COUNT(*) FROM lead_assign la JOIN leads l ON la.lead_id = l.id JOIN users u ON l.added_by = u.id WHERE u.user_type = 8 AND la.lead_status = 5) AS customerLeads,
+        (SELECT COUNT(*) FROM lead_assign la JOIN leads l ON la.lead_id = l.id JOIN users u ON l.added_by = u.id WHERE u.user_type = 8 AND la.lead_status = 6) AS notConnectedLeads,
+        (SELECT COUNT(*) FROM lead_assign la JOIN leads l ON la.lead_id = l.id JOIN users u ON l.added_by = u.id WHERE u.user_type = 8 AND la.lead_status = 7) AS negotiationLeads,
+        (SELECT COUNT(*) FROM lead_assign la JOIN leads l ON la.lead_id = l.id JOIN users u ON l.added_by = u.id WHERE u.user_type = 8 AND la.lead_status = 8) AS prospectedLeads,
+        (SELECT COUNT(*) FROM lead_followups lf JOIN leads l ON lf.lead_id = l.id WHERE l.lead_type = 2 AND DATE(lf.followup_date) = CURDATE()) AS followupToday
+    `);
+
+    const row: any = stats[0] || {};
+    const data: Record<string, number> = {};
+    for (const [k, v] of Object.entries(row)) {
+      data[k] = Number(v ?? 0);
+    }
+
+    res.json({
+      success: true,
+      data,
+    });
+  } catch (error: any) {
+    console.error('Error fetching franchise partners leads stats:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch stats' });
+  }
+});
+
+// Franchise Partners (user_type = 8) list for partner filter dropdown
+router.get('/franchise-partners-leads-partners', async (req, res) => {
+  try {
+    const partners: any[] = await prisma.$queryRawUnsafe(`
+      SELECT DISTINCT u.id, u.username
+      FROM users u
+      JOIN leads l ON l.added_by = u.id
+      WHERE u.user_type = 8
+      ORDER BY u.username ASC
+    `);
+    res.json({ success: true, data: serializeBigInt(partners) });
+  } catch (error: any) {
+    console.error('Error fetching franchise partners list:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch partners' });
+  }
+});
+
+// Today's followup calls for partner leads (old GetFollowupCallsDetails)
+router.get('/franchise-partners-leads-followups', async (req, res) => {
+  try {
+    const followups: any[] = await prisma.$queryRawUnsafe(`
+      SELECT lf.id, lf.lead_id, lf.followup_date, lf.followup_time, lf.followup_remark,
+             l.name, l.contact, l.email, l.city, l.state
+      FROM lead_followups lf
+      JOIN leads l ON lf.lead_id = l.id
+      WHERE l.lead_type = 2 AND DATE(lf.followup_date) = CURDATE()
+      ORDER BY lf.id DESC
+    `);
+    res.json({ success: true, data: serializeBigInt(followups) });
+  } catch (error: any) {
+    console.error('Error fetching followup calls:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch followups' });
+  }
+});
+
+// Franchise Manage Employee — partners are users with user_type = 8 (old FMController::ManageEmployee)
+router.get('/franchise-manage-employee', async (req, res) => {
+  try {
+    const actor = actorFromRequest(req);
+    const data: any[] = await prisma.$queryRawUnsafe(`
+      SELECT u.id, u.username, u.email, u.contact, u.status, u.is_online,
+             u.user_date, u.last_login_at, u.added_by, u.company_id,
+             ab.username AS added_by_name,
+             pr.code AS ref_code, pr.url AS ref_url
+      FROM users u
+      LEFT JOIN users ab ON ab.id = u.added_by
+      LEFT JOIN partner_refs pr ON pr.user_id = u.id
+      WHERE u.user_type = 8
+      ORDER BY u.id DESC
+    `);
+    const rows = serializeBigInt(data).map((row: any) => ({
+      ...row,
+      last_login_at: redactLastLogin(actor, 10, row.last_login_at),
+    }));
+    res.json({ success: true, data: rows });
+  } catch (error: any) {
+    console.error('Error fetching franchise employees:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch franchise employees' });
+  }
+});
+
+router.post('/franchise-manage-employee', async (req, res) => {
+  try {
+    const { username, email, contact, password } = req.body;
+    if (!username || !email || !password) {
+      return res
+        .status(400)
+        .json({ success: false, error: 'Name, email and password are required' });
+    }
+
+    const existing: any[] = await prisma.$queryRawUnsafe(
+      `SELECT id FROM users WHERE email = ? LIMIT 1`,
+      String(email)
+    );
+    if (existing.length > 0) {
+      return res.status(400).json({ success: false, error: 'Email already exists' });
+    }
+
+    const user = await prisma.users.findUnique({
+      where: { id: BigInt(req.user!.user_id) },
+      select: { company_id: true },
+    });
+    const companyId = user?.company_id || 'ETax1';
+
+    await prisma.$queryRawUnsafe(
+      `INSERT INTO users (username, email, contact, user_type, password, status, added_by, user_token, user_date, company_id, created_at, updated_at)
+       VALUES (?, ?, ?, 8, ?, 1, ?, '', CURDATE(), ?, NOW(), NOW())`,
+      String(username),
+      String(email),
+      String(contact || ''),
+      String(password),
+      Number(req.user!.user_id),
+      String(companyId)
+    );
+    const newRow: any[] = await prisma.$queryRawUnsafe(
+      `SELECT id FROM users WHERE email = ? AND user_type = 8 ORDER BY id DESC LIMIT 1`,
+      String(email)
+    );
+    const newId = Number(newRow[0]?.id || 0);
+
+    // Generate partner referral/inquiry link (old AddFranchiseEmployee)
+    let refCode = '';
+    let refUrl = '';
+    if (newId) {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      do {
+        refCode =
+          'REF-' +
+          Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+        const dup: any[] = await prisma.$queryRawUnsafe(
+          `SELECT id FROM partner_refs WHERE code = ? LIMIT 1`,
+          refCode
+        );
+        if (dup.length === 0) break;
+        refCode = '';
+      } while (true);
+      refUrl = `https://etaxwala.com/InquiryFormm?ref=${refCode}`;
+      await prisma.$queryRawUnsafe(
+        `INSERT INTO partner_refs (user_id, code, url, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())`,
+        newId,
+        refCode,
+        refUrl
+      );
+    }
+
+    res.json({
+      success: true,
+      message: 'Franchise partner added successfully',
+      ref_code: refCode,
+      ref_url: refUrl,
+    });
+  } catch (error: any) {
+    console.error('Error adding franchise employee:', error);
+    res.status(500).json({ success: false, error: 'Failed to add franchise partner' });
+  }
+});
+
+router.put('/franchise-manage-employee/:id', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { username, email, contact, password } = req.body;
+    if (!username || !email) {
+      return res.status(400).json({ success: false, error: 'Name and email are required' });
+    }
+    const dup: any[] = await prisma.$queryRawUnsafe(
+      `SELECT id FROM users WHERE email = ? AND id != ? LIMIT 1`,
+      String(email),
+      id
+    );
+    if (dup.length > 0) {
+      return res.status(400).json({ success: false, error: 'Email already exists' });
+    }
+    if (password) {
+      await prisma.$queryRawUnsafe(
+        `UPDATE users SET username = ?, email = ?, contact = ?, password = ?, updated_at = NOW() WHERE id = ? AND user_type = 8`,
+        String(username),
+        String(email),
+        String(contact || ''),
+        String(password),
+        id
+      );
+    } else {
+      await prisma.$queryRawUnsafe(
+        `UPDATE users SET username = ?, email = ?, contact = ?, updated_at = NOW() WHERE id = ? AND user_type = 8`,
+        String(username),
+        String(email),
+        String(contact || ''),
+        id
+      );
+    }
+    res.json({ success: true, message: 'Franchise partner updated successfully' });
+  } catch (error: any) {
+    console.error('Error updating franchise employee:', error);
+    res.status(500).json({ success: false, error: 'Failed to update franchise partner' });
+  }
+});
+
+router.delete('/franchise-manage-employee/:id', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    await prisma.$queryRawUnsafe(`DELETE FROM partner_refs WHERE user_id = ?`, id);
+    await prisma.$queryRawUnsafe(`DELETE FROM users WHERE id = ? AND user_type = 8`, id);
+    res.json({ success: true, message: 'Franchise partner deleted successfully' });
+  } catch (error: any) {
+    console.error('Error deleting franchise employee:', error);
+    res.status(500).json({ success: false, error: 'Failed to delete franchise partner' });
+  }
+});
+
+// Franchise Dashboard — real stats (old FM dashboard data: partners, leads, conversions)
+router.get('/franchise-dashboard-stats', async (req, res) => {
+  try {
+    const stats: any[] = await prisma.$queryRawUnsafe(`
+      SELECT
+        (SELECT COUNT(*) FROM users WHERE user_type = 8 AND status = 1) AS totalPartners,
+        (SELECT COUNT(*) FROM users WHERE user_type = 8) AS totalPartnerUsers,
+        (SELECT COUNT(*) FROM leads l JOIN users u ON l.added_by = u.id
+          WHERE u.user_type = 8 AND l.lead_type = 2) AS totalLeads,
+        (SELECT COUNT(*) FROM leads l JOIN users u ON l.added_by = u.id
+          WHERE u.user_type = 8 AND l.lead_type = 2
+            AND l.date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')) AS leadsThisMonth,
+        (SELECT COUNT(DISTINCT la.lead_id) FROM lead_assign la
+          JOIN leads l ON la.lead_id = l.id JOIN users u ON l.added_by = u.id
+          WHERE u.user_type = 8 AND la.id = (
+            SELECT MAX(id) FROM lead_assign x WHERE x.lead_id = la.lead_id
+          ) AND la.lead_status = 5) AS convertedLeads
+    `);
+
+    const topPartners: any[] = await prisma.$queryRawUnsafe(`
+      SELECT u.id, u.username, u.email, u.contact, u.user_date,
+             COUNT(l.id) AS leadsSent,
+             SUM(CASE WHEN la.lead_status = 5 THEN 1 ELSE 0 END) AS converted
+      FROM users u
+      LEFT JOIN leads l ON l.added_by = u.id AND l.lead_type = 2
+      LEFT JOIN (
+        SELECT la1.* FROM lead_assign la1
+        INNER JOIN (SELECT lead_id, MAX(id) AS mid FROM lead_assign GROUP BY lead_id) t
+          ON la1.id = t.mid
+      ) la ON la.lead_id = l.id
+      WHERE u.user_type = 8
+      GROUP BY u.id, u.username, u.email, u.contact, u.user_date
+      ORDER BY leadsSent DESC, u.id DESC
+      LIMIT 10
+    `);
+
+    const recentChats: any[] = await (
+      prisma.$queryRawUnsafe<any[]>(`
+      SELECT cc.chat_msg, cc.service_id, cc.date, s.service_name, c.name AS customer_name,
+        CASE WHEN cc.chat_to = 0 THEN c.name ELSE sender.username END AS sender_name
+      FROM customer_chatting cc
+      INNER JOIN services s ON cc.service_id = s.service_id
+      INNER JOIN customers c ON ((cc.chat_to = 0 AND c.id = cc.chat_from) OR (cc.chat_to != 0 AND c.id = cc.chat_to))
+      LEFT JOIN users sender ON sender.id = cc.chat_from
+      INNER JOIN users added_by_u ON added_by_u.id = c.added_by
+      WHERE c.is_partner = 2 AND added_by_u.user_type = 8
+      ORDER BY cc.chat_id DESC
+      LIMIT 10
+    `) as Promise<any[]>
+    ).catch(() => [] as any[]);
+
+    const recentServices: any[] = await (
+      prisma.$queryRawUnsafe<any[]>(`
+      SELECT cwt.work, cwt.status, cwt.service_id, cwt.date, s.service_name, c.name
+      FROM customer_work_timeline cwt
+      INNER JOIN (
+        SELECT MAX(id) AS max_cwt_id FROM customer_work_timeline GROUP BY cust_id
+      ) mt ON cwt.id = mt.max_cwt_id
+      INNER JOIN services s ON cwt.service_id = s.service_id
+      INNER JOIN customers c ON c.id = cwt.cust_id
+      INNER JOIN users u ON u.id = c.added_by
+      WHERE c.is_partner = 2 AND u.user_type = 8
+      ORDER BY cwt.id DESC
+      LIMIT 10
+    `) as Promise<any[]>
+    ).catch(() => [] as any[]);
+
+    const row: any = stats[0] || {};
+    const data: Record<string, number> = {};
+    for (const [k, v] of Object.entries(row)) data[k] = Number(v ?? 0);
+
+    res.json({
+      success: true,
+      data: {
+        ...data,
+        topPartners: serializeBigInt(topPartners),
+        recentChats: serializeBigInt(recentChats),
+        recentServices: serializeBigInt(recentServices),
+      },
+    });
+  } catch (error: any) {
+    console.error('Error fetching franchise dashboard stats:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch dashboard stats' });
+  }
+});
+
+// Franchise All Services — package info for Buy Now modal (old PackageInfo)
+router.get('/franchise-package-info', async (req, res) => {
+  try {
+    const serviceId = Number(req.query.service_id);
+    if (!serviceId) return res.status(400).json({ success: false, error: 'service_id required' });
+
+    const packages: any[] = await prisma.$queryRawUnsafe(
+      `SELECT * FROM combo_packages WHERE cp_title = ?`,
+      serviceId
+    );
+    const services: any[] = await prisma.$queryRawUnsafe(
+      `SELECT service_id, service_name, service_price, description, partner_percentage, category_id FROM services`
+    );
+
+    res.json({
+      success: true,
+      data: { packages: serializeBigInt(packages), services: serializeBigInt(services) },
+    });
+  } catch (error: any) {
+    console.error('Error fetching package info:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch package info' });
+  }
+});
+
+// Franchise service price for a combo package (old Get-Franchise-Service-Price)
+router.get('/franchise-service-price', async (req, res) => {
+  try {
+    const cpId = Number(req.query.cp_id);
+    if (!cpId) return res.status(400).json({ success: false, error: 'cp_id required' });
+
+    const cp: any[] = await prisma.$queryRawUnsafe(
+      `SELECT cp_id, service_id, cp_type, cp_discount FROM combo_packages WHERE cp_id = ?`,
+      cpId
+    );
+    if (!cp.length) return res.json({ success: true, data: 0 });
+
+    // cp.service_id may be a single id or comma-separated list
+    const ids = String(cp[0].service_id || '')
+      .split(',')
+      .map((s) => parseInt(s.trim(), 10))
+      .filter((n) => !isNaN(n) && n > 0);
+    if (!ids.length) return res.json({ success: true, data: 0 });
+
+    const placeholders = ids.map(() => '?').join(',');
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT partner_percentage FROM services WHERE service_id IN (${placeholders})`,
+      ...ids
+    );
+    const sum = rows.reduce((a, r) => a + Number(r.partner_percentage || 0), 0);
+    const discount = Number(cp[0].cp_discount || 0);
+    const total = Math.floor(sum - (sum * discount) / 100);
+
+    res.json({ success: true, data: total });
+  } catch (error: any) {
+    console.error('Error fetching service price:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch price' });
+  }
+});
+
+// Apply coupon code (old apply-coupon-code)
+router.get('/franchise-apply-coupon', async (req, res) => {
+  try {
+    const { coupon_code, total_price } = req.query;
+    if (!coupon_code || !total_price) {
+      return res
+        .status(400)
+        .json({ success: false, error: 'coupon_code and total_price required' });
+    }
+    const coupons: any[] = await prisma.$queryRawUnsafe(
+      `SELECT coupon_type, coupon_discount FROM coupons WHERE coupon_name = ? AND is_active = 0 LIMIT 1`,
+      String(coupon_code)
+    );
+    if (!coupons.length) {
+      return res.status(400).json({ success: false, error: 'Coupon Expired or Not Found' });
+    }
+    const c = coupons[0];
+    const tp = Number(total_price);
+    const discounted =
+      Number(c.coupon_type) === 0
+        ? tp - Number(c.coupon_discount || 0)
+        : tp - tp * (Number(c.coupon_discount || 0) / 100);
+    res.json({ success: true, data: Math.max(0, Math.floor(discounted)) });
+  } catch (error: any) {
+    console.error('Error applying coupon:', error);
+    res.status(500).json({ success: false, error: 'Failed to apply coupon' });
+  }
+});
+
+// Customer inquiry from All Services (old customer-inquiry-form)
+router.post('/franchise-customer-inquiry', async (req, res) => {
+  try {
+    const { service_id, query } = req.body;
+    if (!service_id || !query) {
+      return res.status(400).json({ success: false, error: 'service_id and query are required' });
+    }
+    await prisma.$queryRawUnsafe(
+      `INSERT INTO customer_inquiries (cust_id, service_id, cust_query, inquiry_from, inq_date)
+       VALUES (?, ?, ?, 1, NOW())`,
+      Number(req.user!.user_id),
+      Number(service_id),
+      String(query)
+    );
+    res.json({ success: true, message: 'Inquiry Submitted' });
+  } catch (error: any) {
+    console.error('Error submitting inquiry:', error);
+    res.status(500).json({ success: false, error: 'Failed to submit inquiry' });
+  }
+});
+
+// Partner offline/online order — full flow from old OrderController::partnersubPayment
+router.post(
+  '/franchise-partner-order',
+  emiProofUpload.single('payment_screenshot'),
+  async (req, res) => {
+    try {
+      const b = req.body;
+      const required = [
+        'customer_name',
+        'customer_email',
+        'customer_mobile',
+        'customer_service',
+        'customer_businessName',
+        'customer_state',
+        'customer_city',
+        'customer_total_service_price',
+        'payment_mode',
+        'customer_payment_mode',
+        'customer_paid_amount',
+        'customer_unpaid_amount',
+        'customer_comment',
+      ];
+      for (const f of required) {
+        if (b[f] === undefined || b[f] === null || b[f] === '') {
+          return res.status(400).json({ success: false, error: `${f} is required` });
+        }
+      }
+
+      const userId = Number(req.user!.user_id);
+      const paymentMode = Number(b.payment_mode); // 0=offline, 1=online
+      const cpId = Number(b.customer_service);
+      const totalAmount = Number(b.customer_total_service_price);
+      const paidAmount = Number(b.customer_paid_amount);
+      const unpaidAmount =
+        Number(b.customer_unpaid_amount) || Math.max(totalAmount - paidAmount, 0);
+      const paymentType = Number(b.customer_payment_mode); // 1=no emi, 2=2 emi, 3=3 emi
+      const customerEmail = String(b.customer_email).toLowerCase().trim();
+      const customerMobile = String(b.customer_mobile).replace(/\D/g, '');
+      const proofFile = (req as any).file as Express.Multer.File | undefined;
+
+      const user = await prisma.users.findUnique({
+        where: { id: BigInt(userId) },
+        select: { company_id: true },
+      });
+      const companyId = b.company_id || user?.company_id || 'ETax1';
+
+      const existing: any[] = await prisma.$queryRawUnsafe(
+        `SELECT id FROM customers WHERE email = ? LIMIT 1`,
+        customerEmail
+      );
+      if (existing.length > 0) {
+        return res.status(409).json({ success: false, error: 'Customer already exists.' });
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        // 1. Lead — leads.id has no AUTO_INCREMENT in this DB; assign manually
+        const maxLeadRow: any[] = await tx.$queryRawUnsafe(
+          `SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM leads`
+        );
+        const leadId = Number(maxLeadRow[0]?.next_id || 1);
+        await tx.$queryRawUnsafe(
+          `INSERT INTO leads (id, name, email, contact, service, state, city, lead_note, added_by, is_assign, lead_type, is_customer, is_payment, company_id, date, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 2, 1, ?, ?, CURDATE(), NOW(), NOW())`,
+          leadId,
+          String(b.customer_name),
+          customerEmail,
+          customerMobile,
+          String(cpId),
+          String(b.customer_state),
+          String(b.customer_city),
+          String(b.customer_comment),
+          userId,
+          paymentMode,
+          String(companyId)
+        );
+        const maxAssignRow: any[] = await tx.$queryRawUnsafe(
+          `SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM lead_assign`
+        );
+        await tx.$queryRawUnsafe(
+          `INSERT INTO lead_assign (id, lead_id, assign_to, lead_type, lead_status, assign_date) VALUES (?, ?, ?, 2, 0, NOW())`,
+          Number(maxAssignRow[0]?.next_id || 1),
+          leadId,
+          userId
+        );
+
+        // 2. Customer
+        await tx.$queryRawUnsafe(
+          `INSERT INTO customers (lead_id, name, business, email, contact, password, service, service_price, state, city, added_by, company_id, is_payment, is_active, is_approve, is_partner, customer_token, date)
+         VALUES (?, ?, ?, ?, ?, '123456', ?, ?, ?, ?, ?, ?, ?, 1, 0, 2, '', NOW())`,
+          leadId,
+          String(b.customer_name),
+          String(b.customer_businessName),
+          customerEmail,
+          customerMobile,
+          String(cpId),
+          totalAmount,
+          String(b.customer_state),
+          String(b.customer_city),
+          userId,
+          String(companyId),
+          paymentMode
+        );
+        const custRow: any[] = await tx.$queryRawUnsafe(`SELECT LAST_INSERT_ID() AS id`);
+        const custId = Number(custRow[0]?.id || 0);
+
+        // 3. Order (offline + online both recorded; online Razorpay skipped — no keys)
+        const orderRef = `order_${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+        const paymentRef = `offline_${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+        await tx.$queryRawUnsafe(
+          `INSERT INTO orders (customer_id, package_id, order_id, payment_id, total_amount, payment_status)
+         VALUES (?, ?, ?, ?, ?, 1)`,
+          custId,
+          cpId,
+          orderRef,
+          paymentRef,
+          totalAmount
+        );
+        const orderRow: any[] = await tx.$queryRawUnsafe(`SELECT LAST_INSERT_ID() AS id`);
+        const orderId = Number(orderRow[0]?.id || 0);
+
+        // 4. EMI record
+        await tx.$queryRawUnsafe(
+          `INSERT INTO customer_emi (customer_id, order_id, emi_type, emi_total_amount, emi_paid_amount, emi_unpaid_amount, emi_due_date, emi_comment, payment_screenshot, date)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NOW())`,
+          custId,
+          orderId,
+          paymentType,
+          totalAmount,
+          paidAmount,
+          unpaidAmount,
+          b.customer_due_date || null,
+          String(b.customer_comment)
+        );
+        const emiRow: any[] = await tx.$queryRawUnsafe(`SELECT LAST_INSERT_ID() AS id`);
+        const emiId = Number(emiRow[0]?.id || 0);
+
+        // Save payment screenshot into EMI proofs store (viewable via /v1/crm/emi-proofs)
+        let screenshot: string | null = null;
+        if (proofFile) {
+          screenshot = saveEmiProofToDisk(proofFile, emiId).filename;
+          await tx.$queryRawUnsafe(
+            `UPDATE customer_emi SET payment_screenshot = ? WHERE emi_id = ?`,
+            screenshot,
+            emiId
+          );
+        }
+
+        // 5. Customer dues
+        await tx.$queryRawUnsafe(
+          `INSERT INTO customer_dues (emi_id, customer_id, paid_amount, unpaid_amount, payment_screenshot, date, added_by)
+         VALUES (?, ?, ?, ?, ?, NOW(), ?)`,
+          emiId,
+          custId,
+          paidAmount,
+          unpaidAmount,
+          screenshot,
+          userId
+        );
+
+        // 6. Operation tasks (old createTasks logic)
+        const pkgSvc: any[] = await tx.$queryRawUnsafe(
+          `SELECT s.service_name, s.service_id, s.category_id
+         FROM combo_packages cp
+         LEFT JOIN services s ON cp.cp_title = s.service_id
+         WHERE cp.cp_id = ? LIMIT 1`,
+          cpId
+        );
+        if (pkgSvc.length) {
+          const s = pkgSvc[0];
+          const sid = Number(s.service_id);
+          const ss = String(s.service_name || '');
+          const catId = Number(s.category_id || 0);
+          const singleTaskIds = [
+            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+            123, 124, 125, 126, 127, 128, 129, 130, 229, 230, 236, 255, 265, 284,
+          ];
+          const noSupportIds = [22, 23, 33, 61, 62, 64, 65, 66, 67, 68, 69, 70, 72];
+          const cat4Tasks = [
+            'Form INC 20A',
+            'Form ADT 1',
+            'Balance Sheet Preparation',
+            'ITR Filing',
+            'DIN KYC',
+            'Form AOC 4',
+            'Form MGT 7A',
+          ];
+
+          // operation_tasks.task_id has no AUTO_INCREMENT — assign manually
+          const maxTaskRow: any[] = await tx.$queryRawUnsafe(
+            `SELECT COALESCE(MAX(task_id), 0) + 1 AS next_id FROM operation_tasks`
+          );
+          let nextTaskId = Number(maxTaskRow[0]?.next_id || 1);
+          const insertTask = async (taskName: string) => {
+            await tx.$queryRawUnsafe(
+              `INSERT INTO operation_tasks (task_id, cust_id, service_id, task_name, added_by, order_id) VALUES (?, ?, ?, ?, ?, ?)`,
+              nextTaskId++,
+              custId,
+              sid,
+              taskName,
+              userId,
+              orderId
+            );
+          };
+
+          if (singleTaskIds.includes(sid)) {
+            await insertTask(ss);
+            await insertTask('Customer Support');
+          } else {
+            await insertTask(ss);
+            if (!noSupportIds.includes(sid)) await insertTask('Customer Support');
+            if (catId === 4) for (const t of cat4Tasks) await insertTask(t);
+            else if (catId === 1) await insertTask('DSC Application');
+          }
+        }
+
+        // 7. Confirm lead as customer
+        await tx.$queryRawUnsafe(
+          `UPDATE lead_assign SET lead_status = 5 WHERE lead_id = ?`,
+          leadId
+        );
+
+        // 8. Apply coupon usage
+        if (b.apply_coupon) {
+          await tx.$queryRawUnsafe(
+            `UPDATE coupons SET coupon_remaining = GREATEST(coupon_remaining - 1, 0),
+             is_active = CASE WHEN coupon_remaining - 1 <= 0 THEN 1 ELSE is_active END
+           WHERE coupon_name = ?`,
+            String(b.apply_coupon)
+          );
+        }
+
+        return { leadId, custId, orderId, emiId };
+      });
+
+      res.json({
+        success: true,
+        message: 'Customer order created successfully',
+        data: result,
+      });
+    } catch (error: any) {
+      console.error('Error creating partner order:', error);
+      res
+        .status(500)
+        .json({ success: false, error: `Failed to create order: ${error?.message || 'unknown'}` });
+    }
+  }
+);
+
+// ─── Franchise Partner (FE) — Manage Leads ─────────────────────────────
+// Old: FEController::ManageClient / EmpLeadFilter / GetEmpLeadCount
+
+const FE_LEAD_STATUS_LABELS: Record<number, string> = {
+  0: 'New',
+  1: 'Not Interested',
+  2: 'Interested',
+  3: 'Quotation',
+  4: 'Hot',
+  5: 'Customer',
+  6: 'Not Connected',
+  7: 'Negotiation',
+  8: 'Prospected',
+};
+
+router.get('/franchise-employee-leads', async (req, res) => {
+  try {
+    const userId = Number(req.user!.user_id);
+    const { page = 1, limit = 20, search = '', lead_status = 'all' } = req.query;
+    const offset = (Number(page) - 1) * Number(limit);
+
+    const statusFilter =
+      lead_status !== 'all' && lead_status !== '' && lead_status !== undefined
+        ? `AND la.lead_status = ${Number(lead_status)}`
+        : '';
+
+    const searchFilter = search ? `AND (l.name LIKE ? OR l.email LIKE ? OR l.contact LIKE ?)` : '';
+    const searchParams = search ? [`%${search}%`, `%${search}%`, `%${search}%`] : [];
+
+    const sql = `
+      SELECT l.id, l.name, l.email, l.contact, l.state, l.city, l.service, l.date,
+             la.lead_status, la.assign_date,
+             s.service_id AS service_id,
+             COALESCE(s.service_name, CAST(cp.cp_title AS CHAR), CAST(l.service AS CHAR)) AS service_name,
+             fu.followup_date
+      FROM leads l
+      LEFT JOIN lead_assign la ON la.id = (
+        SELECT la2.id FROM lead_assign la2 WHERE la2.lead_id = l.id ORDER BY la2.id DESC LIMIT 1
+      )
+      LEFT JOIN combo_packages cp ON cp.cp_id = l.service
+      LEFT JOIN services s ON s.service_id = cp.cp_title
+      LEFT JOIN (
+        SELECT lead_id, followup_date FROM (
+          SELECT lead_id, followup_date,
+                 ROW_NUMBER() OVER (PARTITION BY lead_id ORDER BY id DESC) rn
+          FROM lead_followups
+        ) t WHERE rn = 1
+      ) fu ON fu.lead_id = l.id
+      WHERE l.added_by = ? AND l.lead_type = 2 AND l.is_customer IN (0,1)
+      ${statusFilter} ${searchFilter}
+      ORDER BY l.id DESC
+      LIMIT ? OFFSET ?`;
+
+    const leads: any[] = await prisma.$queryRawUnsafe(
+      sql,
+      userId,
+      ...searchParams,
+      Number(limit),
+      offset
+    );
+
+    const countSql = `
+      SELECT COUNT(*) AS total FROM leads l
+      LEFT JOIN lead_assign la ON la.id = (
+        SELECT la2.id FROM lead_assign la2 WHERE la2.lead_id = l.id ORDER BY la2.id DESC LIMIT 1
+      )
+      WHERE l.added_by = ? AND l.lead_type = 2 AND l.is_customer IN (0,1)
+      ${statusFilter} ${searchFilter}`;
+    const countRows: any[] = await prisma.$queryRawUnsafe(countSql, userId, ...searchParams);
+    const total = Number(countRows[0]?.total || 0);
+
+    res.json({
+      success: true,
+      data: serializeBigInt(leads).map((r: any) => ({
+        ...r,
+        lead_status_label: FE_LEAD_STATUS_LABELS[Number(r.lead_status ?? 0)] || 'Unknown',
+      })),
+      pagination: {
+        page: Number(page),
+        limit: Number(limit),
+        total,
+        totalPages: Math.ceil(total / Number(limit)),
+      },
+    });
+  } catch (error: any) {
+    console.error('Error fetching franchise employee leads:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch leads' });
+  }
+});
+
+router.get('/franchise-employee-leads-stats', async (req, res) => {
+  try {
+    const userId = Number(req.user!.user_id);
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT lead_status, COUNT(*) AS cnt FROM lead_assign WHERE assign_to = ? GROUP BY lead_status`,
+      userId
+    );
+    const counts: Record<number, number> = {};
+    let assignTotal = 0;
+    for (const r of rows) {
+      const st = Number(r.lead_status ?? 0);
+      counts[st] = Number(r.cnt);
+      assignTotal += Number(r.cnt);
+    }
+    const totalLeadsRows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT COUNT(*) AS cnt FROM leads WHERE added_by = ?`,
+      userId
+    );
+    const followupRows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT COUNT(*) AS cnt FROM lead_followups WHERE user_id = ? AND followup_date = CURDATE()`,
+      userId
+    );
+    res.json({
+      success: true,
+      data: {
+        totalLeads: Number(totalLeadsRows[0]?.cnt || 0),
+        assignTotal,
+        newLeads: counts[0] || 0,
+        notintrestedLeads: counts[1] || 0,
+        intrestedLeads: counts[2] || 0,
+        quotationLeads: counts[3] || 0,
+        hotLeads: counts[4] || 0,
+        customerLeads: counts[5] || 0,
+        notconnectedLeads: counts[6] || 0,
+        negotiationLeads: counts[7] || 0,
+        prospectedLeads: counts[8] || 0,
+        followupToday: Number(followupRows[0]?.cnt || 0),
+      },
+    });
+  } catch (error: any) {
+    console.error('Error fetching franchise employee lead stats:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch stats' });
+  }
+});
+
+// Add lead — old AddFClient (service select sends service_id; stored as cp_id via cp_title)
+router.post('/franchise-employee-leads', async (req, res) => {
+  try {
+    const userId = Number(req.user!.user_id);
+    const { name, email, contact, service, state, city } = req.body;
+    if (!name || !contact) {
+      return res.status(400).json({ success: false, error: 'name and contact are required' });
+    }
+
+    const user = await prisma.users.findUnique({
+      where: { id: BigInt(userId) },
+      select: { company_id: true },
+    });
+
+    // Old logic: service dropdown value = service_id → find combo_package with cp_title = service_id → store cp_id
+    let serviceId: number | null = null;
+    if (service) {
+      const cp: any[] = await prisma.$queryRawUnsafe(
+        `SELECT cp_id FROM combo_packages WHERE cp_title = ? LIMIT 1`,
+        Number(service)
+      );
+      serviceId = cp.length ? Number(cp[0].cp_id) : null;
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$queryRawUnsafe(
+        `INSERT INTO leads (name, email, contact, service, state, city, added_by, lead_type, company_id, is_assign)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 2, ?, 1)`,
+        String(name),
+        String(email || ''),
+        String(contact),
+        serviceId,
+        String(state || ''),
+        String(city || ''),
+        userId,
+        user?.company_id || null
+      );
+      const leadRow: any[] = await tx.$queryRawUnsafe(`SELECT LAST_INSERT_ID() AS id`);
+      const leadId = Number(leadRow[0]?.id || 0);
+      await tx.$queryRawUnsafe(
+        `INSERT INTO lead_assign (lead_id, assign_to, lead_type, lead_status) VALUES (?, ?, 2, 0)`,
+        leadId,
+        userId
+      );
+      return leadId;
+    });
+
+    res.json({ success: true, message: 'Lead added successfully', data: { id: result } });
+  } catch (error: any) {
+    console.error('Error adding franchise employee lead:', error);
+    res.status(500).json({ success: false, error: 'Failed to add lead' });
+  }
+});
+
+// Update lead — old UpdateFClient
+router.put('/franchise-employee-leads/:id', async (req, res) => {
+  try {
+    const { name, email, contact, service, state, city } = req.body;
+    await prisma.$queryRawUnsafe(
+      `UPDATE leads SET name = ?, email = ?, contact = ?, service = ?, state = ?, city = ? WHERE id = ?`,
+      String(name || ''),
+      String(email || ''),
+      String(contact || ''),
+      service ? Number(service) : null,
+      String(state || ''),
+      String(city || ''),
+      Number(req.params.id)
+    );
+    res.json({ success: true, message: 'Lead updated' });
+  } catch (error: any) {
+    console.error('Error updating franchise employee lead:', error);
+    res.status(500).json({ success: false, error: 'Failed to update lead' });
+  }
+});
+
+// Get single lead — old getLeadInfo
+router.get('/franchise-employee-leads/:id', async (req, res) => {
+  try {
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT * FROM leads WHERE id = ? LIMIT 1`,
+      Number(req.params.id)
+    );
+    if (!rows.length) return res.status(404).json({ success: false, error: 'Lead not found' });
+    res.json({ success: true, data: serializeBigInt(rows[0]) });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: 'Failed to fetch lead' });
+  }
+});
+
+// Lead remarks + followups for detail modal — old GetLeadRemarks
+router.get('/franchise-employee-leads/:id/details', async (req, res) => {
+  try {
+    const leadId = Number(req.params.id);
+    const remarks: any[] = await prisma.$queryRawUnsafe(
+      `SELECT * FROM lead_remarks WHERE lead_id = ? ORDER BY id DESC`,
+      leadId
+    );
+    const followups: any[] = await prisma.$queryRawUnsafe(
+      `SELECT * FROM lead_followups WHERE lead_id = ? ORDER BY id DESC LIMIT 20`,
+      leadId
+    );
+    res.json({
+      success: true,
+      data: { remarks: serializeBigInt(remarks), followups: serializeBigInt(followups) },
+    });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: 'Failed to fetch details' });
+  }
+});
+
+// Other services for a lead — old SalesOthersLeadFM / AddOtherLeads (other_leads table)
+router.get('/franchise-employee-leads/:id/other-services', async (req, res) => {
+  try {
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT ol.id, ol.service_id, ol.date, s.service_name
+       FROM other_leads ol
+       LEFT JOIN services s ON ol.service_id = s.service_id
+       WHERE ol.lead_id = ?
+       ORDER BY ol.id DESC`,
+      Number(req.params.id)
+    );
+    res.json({ success: true, data: serializeBigInt(rows) });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: 'Failed to fetch other services' });
+  }
+});
+
+router.post('/franchise-employee-leads/:id/other-services', async (req, res) => {
+  try {
+    const serviceId = Number(req.body.service_id);
+    const leadId = Number(req.params.id);
+    if (!serviceId)
+      return res.status(400).json({ success: false, error: 'service_id is required' });
+    await prisma.$queryRawUnsafe(
+      `INSERT INTO other_leads (lead_id, service_id, date) VALUES (?, ?, NOW())`,
+      leadId,
+      serviceId
+    );
+    res.json({ success: true, message: 'Service Added!!!' });
+  } catch (error: any) {
+    console.error('Error adding other service:', error);
+    res.status(500).json({ success: false, error: 'Failed to add service' });
+  }
+});
+
+// Update lead status — old UpdateLeadStatus
+router.post('/franchise-employee-leads/:id/status', async (req, res) => {
+  try {
+    const userId = Number(req.user!.user_id);
+    const leadId = Number(req.params.id);
+    const leadStatus = Number(req.body.lead_status);
+    const leadRemark = String(req.body.lead_remark || '');
+
+    const custRows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT id FROM customers WHERE lead_id = ? LIMIT 1`,
+      leadId
+    );
+    if (custRows.length > 0) {
+      return res.json({ success: false, message: 'Already Customer!!' });
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.$queryRawUnsafe(
+        `INSERT INTO lead_remarks (user_id, lead_id, lead_status, lead_remark) VALUES (?, ?, ?, ?)`,
+        userId,
+        leadId,
+        leadStatus,
+        leadRemark
+      );
+      await tx.$queryRawUnsafe(
+        `UPDATE lead_assign SET lead_status = ? WHERE lead_id = ?`,
+        leadStatus,
+        leadId
+      );
+      if (leadStatus === 5) {
+        await tx.$queryRawUnsafe(`UPDATE leads SET is_customer = 1 WHERE id = ?`, leadId);
+        const lead: any[] = await tx.$queryRawUnsafe(
+          `SELECT * FROM leads WHERE id = ? LIMIT 1`,
+          leadId
+        );
+        if (lead.length) {
+          const l = lead[0];
+          const existing: any[] = await tx.$queryRawUnsafe(
+            `SELECT id FROM customers WHERE lead_id = ? LIMIT 1`,
+            leadId
+          );
+          if (!existing.length) {
+            await tx.$queryRawUnsafe(
+              `INSERT INTO customers (lead_id, name, email, contact, service, state, city, customer_token, added_by, is_partner)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 2)`,
+              leadId,
+              l.name,
+              l.email,
+              l.contact,
+              l.service,
+              l.state,
+              l.city,
+              `fe_${Date.now()}`,
+              userId
+            );
+          }
+        }
+      }
+    });
+
+    res.json({ success: true, message: 'Status updated' });
+  } catch (error: any) {
+    console.error('Error updating lead status:', error);
+    res.status(500).json({ success: false, error: 'Failed to update status' });
+  }
+});
+
+// Add followup — old AddLeadFollowup
+router.post('/franchise-employee-leads/:id/followup', async (req, res) => {
+  try {
+    const userId = Number(req.user!.user_id);
+    const { followup_date, followup_remark } = req.body;
+    if (!followup_date) {
+      return res.status(400).json({ success: false, error: 'followup_date is required' });
+    }
+    await prisma.$queryRawUnsafe(
+      `INSERT INTO lead_followups (user_id, lead_id, followup_date, followup_remark) VALUES (?, ?, ?, ?)`,
+      userId,
+      Number(req.params.id),
+      String(followup_date),
+      String(followup_remark || '')
+    );
+    res.json({ success: true, message: 'Followup added' });
+  } catch (error: any) {
+    console.error('Error adding followup:', error);
+    res.status(500).json({ success: false, error: 'Failed to add followup' });
+  }
+});
+
+// Convert lead → customer with full order — old FEController::AddOfflineCustomerupdatelead
+// (triggered in old UI when lead status = CUSTOMER)
+router.post(
+  '/franchise-employee-leads/:id/convert-customer',
+  emiProofUpload.single('payment_screenshot'),
+  async (req, res) => {
+    try {
+      const userId = Number(req.user!.user_id);
+      const leadId = Number(req.params.id);
+      const b = req.body;
+
+      const required = [
+        'customer_name',
+        'customer_businessName',
+        'customer_email',
+        'customer_mobile',
+        'customer_state',
+        'customer_city',
+        'customer_total_service_price',
+        'customer_paid_amount',
+        'customer_unpaid_amount',
+        'customer_payment_mode',
+      ];
+      for (const f of required) {
+        if (b[f] === undefined || b[f] === null || b[f] === '') {
+          return res.status(400).json({ success: false, error: `${f} is required` });
+        }
+      }
+
+      const user = await prisma.users.findUnique({
+        where: { id: BigInt(userId) },
+        select: { company_id: true },
+      });
+      const companyId = user?.company_id || null;
+
+      const packageId = b.customer_service ? Number(b.customer_service) : null;
+      const totalAmount = Number(b.customer_total_service_price);
+      const paidAmount = Number(b.customer_paid_amount);
+      const unpaidAmount =
+        Number(b.customer_unpaid_amount) || Math.max(totalAmount - paidAmount, 0);
+      const paymentType = Number(b.customer_payment_mode);
+      const proofFile = (req as any).file as Express.Multer.File | undefined;
+
+      const existingCust: any[] = await prisma.$queryRawUnsafe(
+        `SELECT id FROM customers WHERE lead_id = ? LIMIT 1`,
+        leadId
+      );
+      if (existingCust.length > 0) {
+        return res.json({ success: false, message: 'Already Customer!!' });
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        // 1. Customer (upsert by lead_id like old code)
+        const custData = [
+          String(b.customer_name),
+          String(b.customer_businessName),
+          String(b.customer_email),
+          String(b.customer_mobile),
+          String(b.customer_state),
+          String(b.customer_city),
+          totalAmount,
+          String(packageId ?? ''),
+          companyId,
+          userId,
+          leadId,
+        ];
+        if (existingCust.length) {
+          await tx.$queryRawUnsafe(
+            `UPDATE customers SET name=?, business=?, email=?, contact=?, state=?, city=?,
+               service_price=?, service=?, company_id=?, added_by=?, is_partner=2
+             WHERE lead_id = ?`,
+            ...custData.slice(0, 7),
+            String(packageId ?? ''),
+            companyId,
+            userId,
+            leadId
+          );
+        } else {
+          await tx.$queryRawUnsafe(
+            `INSERT INTO customers (lead_id, name, business, email, contact, state, city,
+               service_price, password, company_id, customer_token, added_by, is_partner, is_payment, is_active, is_approve, service, date)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '123456', ?, ?, ?, 2, 0, 1, 0, ?, NOW())`,
+            leadId,
+            String(b.customer_name),
+            String(b.customer_businessName),
+            String(b.customer_email),
+            String(b.customer_mobile),
+            String(b.customer_state),
+            String(b.customer_city),
+            totalAmount,
+            companyId,
+            `fe_${Date.now()}`,
+            userId,
+            String(packageId ?? '')
+          );
+        }
+        const custRow: any[] = await tx.$queryRawUnsafe(
+          `SELECT id FROM customers WHERE lead_id = ? LIMIT 1`,
+          leadId
+        );
+        const custId = Number(custRow[0]?.id || 0);
+
+        // 2. Order
+        const orderRef = `order_${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+        const paymentRef = `offline_${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+        await tx.$queryRawUnsafe(
+          `INSERT INTO orders (customer_id, package_id, order_id, payment_id, total_amount, payment_status)
+           VALUES (?, ?, ?, ?, ?, 1)`,
+          custId,
+          packageId,
+          orderRef,
+          paymentRef,
+          totalAmount
+        );
+        const orderRow: any[] = await tx.$queryRawUnsafe(`SELECT LAST_INSERT_ID() AS id`);
+        const orderId = Number(orderRow[0]?.id || 0);
+
+        // 3. EMI
+        await tx.$queryRawUnsafe(
+          `INSERT INTO customer_emi (customer_id, order_id, emi_type, emi_total_amount, emi_paid_amount,
+             emi_unpaid_amount, emi_due_date, emi_comment, payment_screenshot, date)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NOW())`,
+          custId,
+          orderId,
+          paymentType,
+          totalAmount,
+          paidAmount,
+          unpaidAmount,
+          b.customer_due_date || null,
+          String(b.customer_comment || '')
+        );
+        const emiRow: any[] = await tx.$queryRawUnsafe(`SELECT LAST_INSERT_ID() AS id`);
+        const emiId = Number(emiRow[0]?.id || 0);
+
+        // Save payment screenshot into EMI proofs store
+        let screenshot: string | null = null;
+        if (proofFile) {
+          screenshot = saveEmiProofToDisk(proofFile, emiId).filename;
+          await tx.$queryRawUnsafe(
+            `UPDATE customer_emi SET payment_screenshot = ? WHERE emi_id = ?`,
+            screenshot,
+            emiId
+          );
+        }
+
+        // 4. Customer dues
+        await tx.$queryRawUnsafe(
+          `INSERT INTO customer_dues (emi_id, customer_id, paid_amount, unpaid_amount, payment_screenshot, date, added_by)
+           VALUES (?, ?, ?, ?, ?, NOW(), ?)`,
+          emiId,
+          custId,
+          paidAmount,
+          unpaidAmount,
+          screenshot,
+          userId
+        );
+
+        // 5. Operation tasks (FEController lists)
+        if (packageId) {
+          const svc: any[] = await tx.$queryRawUnsafe(
+            `SELECT s.service_name, s.service_id, s.category_id
+             FROM combo_packages cp
+             LEFT JOIN services s ON cp.cp_title = s.service_id
+             WHERE cp.cp_id = ? LIMIT 1`,
+            packageId
+          );
+          if (svc.length) {
+            const sd = svc[0];
+            const sid = Number(sd.service_id);
+            const sname = String(sd.service_name || '');
+            const catId = Number(sd.category_id || 0);
+            const singleTaskIds = [
+              106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+              123, 124, 125, 126, 127, 128, 129, 130, 229, 230, 236,
+            ];
+            const noSupportIds = [22, 23, 33, 61, 62, 64, 65, 66, 70];
+            const cat4Tasks = [
+              'Form INC 20A',
+              'Form ADT 1',
+              'Balance Sheet Preparation',
+              'ITR Filing',
+              'DIN KYC',
+              'Form AOC 4',
+              'Form MGT 7A',
+            ];
+            // operation_tasks.task_id has no AUTO_INCREMENT — assign manually
+            const maxTaskRow: any[] = await tx.$queryRawUnsafe(
+              `SELECT COALESCE(MAX(task_id), 0) + 1 AS next_id FROM operation_tasks`
+            );
+            let nextTaskId = Number(maxTaskRow[0]?.next_id || 1);
+            const ins = async (task: string) =>
+              tx.$queryRawUnsafe(
+                `INSERT INTO operation_tasks (task_id, cust_id, service_id, task_name, added_by, order_id) VALUES (?, ?, ?, ?, ?, ?)`,
+                nextTaskId++,
+                custId,
+                sid,
+                task,
+                userId,
+                orderId
+              );
+            if (singleTaskIds.includes(sid)) {
+              await ins(sname);
+              await ins('Customer Support');
+            } else {
+              await ins(sname);
+              if (!noSupportIds.includes(sid)) await ins('Customer Support');
+              if (catId === 4) for (const t of cat4Tasks) await ins(t);
+            }
+          }
+        }
+
+        // 6. Coupon usage
+        if (b.apply_coupon) {
+          await tx.$queryRawUnsafe(
+            `UPDATE coupons SET coupon_remaining = GREATEST(coupon_remaining - 1, 0),
+               is_active = CASE WHEN coupon_remaining - 1 <= 0 THEN 1 ELSE is_active END
+             WHERE coupon_name = ?`,
+            String(b.apply_coupon)
+          );
+        }
+
+        // 7. Lead updates — service=cp_id, status=5, remark
+        await tx.$queryRawUnsafe(
+          `UPDATE leads SET service = ? WHERE id = ?`,
+          String(packageId ?? ''),
+          leadId
+        );
+        await tx.$queryRawUnsafe(
+          `UPDATE lead_assign SET lead_status = 5, assign_to = ? WHERE lead_id = ?`,
+          userId,
+          leadId
+        );
+        await tx.$queryRawUnsafe(
+          `INSERT INTO lead_remarks (user_id, lead_id, lead_status, lead_remark) VALUES (?, ?, 5, ?)`,
+          userId,
+          leadId,
+          String(b.customer_comment || 'Converted to customer')
+        );
+
+        return { custId, orderId, emiId };
+      });
+
+      res.json({ success: true, message: 'Customer created successfully!', data: result });
+    } catch (error: any) {
+      console.error('Error converting lead to customer:', error);
+      res.status(500).json({
+        success: false,
+        error: `Failed to create customer: ${error?.message || 'unknown'}`,
+      });
+    }
+  }
+);
+
+// Today's followup calls — old GetFollowupCalls
+router.get('/franchise-employee-followups-today', async (req, res) => {
+  try {
+    const userId = Number(req.user!.user_id);
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT lf.id, lf.followup_date, lf.followup_remark, l.name AS client_name, l.contact
+       FROM lead_followups lf
+       LEFT JOIN leads l ON lf.lead_id = l.id
+       WHERE lf.user_id = ? AND lf.followup_date = CURDATE()
+       ORDER BY lf.id DESC`,
+      userId
+    );
+    res.json({ success: true, data: serializeBigInt(rows) });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: 'Failed to fetch followups' });
+  }
+});
+
+// ─── Franchise Partner (FE) — Manage Inquiries ─────────────────────────
+// Old: FEController::FCustomersInquries (inquiry_from = 2, customers.added_by = partner)
+router.get('/franchise-employee-inquiries', async (req, res) => {
+  try {
+    const userId = Number(req.user!.user_id);
+    const { page = 1, limit = 20, search = '' } = req.query;
+    const offset = (Number(page) - 1) * Number(limit);
+    const searchFilter = search
+      ? `AND (c.name LIKE ? OR c.email LIKE ? OR c.contact LIKE ? OR ci.cust_query LIKE ?)`
+      : '';
+    const searchParams = search ? [`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`] : [];
+
+    const sql = `
+      SELECT ci.inq_id, ci.cust_id, ci.cust_query, ci.inq_date,
+             c.id AS customer_id, c.name, c.email, c.contact, c.state, c.city,
+             s.service_name
+      FROM customer_inquiries ci
+      LEFT JOIN customers c ON ci.cust_id = c.id
+      LEFT JOIN services s ON ci.service_id = s.service_id
+      WHERE ci.inquiry_from = 2 AND c.added_by = ? ${searchFilter}
+      ORDER BY ci.inq_id DESC
+      LIMIT ? OFFSET ?`;
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      sql,
+      userId,
+      ...searchParams,
+      Number(limit),
+      offset
+    );
+
+    const countRows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT COUNT(*) AS total FROM customer_inquiries ci
+       LEFT JOIN customers c ON ci.cust_id = c.id
+       WHERE ci.inquiry_from = 2 AND c.added_by = ? ${searchFilter}`,
+      userId,
+      ...searchParams
+    );
+    const total = Number(countRows[0]?.total || 0);
+
+    res.json({
+      success: true,
+      data: serializeBigInt(rows),
+      pagination: {
+        page: Number(page),
+        limit: Number(limit),
+        total,
+        totalPages: Math.ceil(total / Number(limit)),
+      },
+    });
+  } catch (error: any) {
+    console.error('Error fetching franchise employee inquiries:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch inquiries' });
+  }
+});
+
+// ─── Franchise Partner (FE) — Customer Orders ──────────────────────────
+// Old: FEController::FCustomerOrders (+ category/status/package_type filters)
+router.get('/franchise-employee-orders', async (req, res) => {
+  try {
+    const userId = Number(req.user!.user_id);
+    const {
+      page = 1,
+      limit = 20,
+      category_id = 0,
+      package_type = 0,
+      status = '',
+      search = '',
+    } = req.query;
+    const offset = (Number(page) - 1) * Number(limit);
+
+    const where: string[] = [
+      'orders.payment_status >= 0',
+      'customers.added_by = ?',
+      'customers.is_partner = 2',
+    ];
+    const params: any[] = [userId];
+
+    if (category_id && Number(category_id) !== 0) {
+      where.push('categories.category_id = ?');
+      params.push(Number(category_id));
+    }
+    if (package_type && Number(package_type) !== 0) {
+      where.push('cp.cp_type = ?');
+      params.push(Number(package_type));
+    }
+    if (status !== '' && status !== undefined && status !== null) {
+      where.push('customers.is_approve = ?');
+      params.push(Number(status));
+    }
+    if (search) {
+      where.push('(customers.name LIKE ? OR customers.contact LIKE ? OR s.service_name LIKE ?)');
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    }
+
+    const whereSql = `WHERE ${where.join(' AND ')}`;
+
+    const sql = `
+      SELECT orders.id AS order_id, orders.order_id AS order_ref, orders.payment_id,
+             orders.total_amount AS order_total, orders.payment_status,
+             cp.cp_id AS package_id, cp.cp_type, cp.cp_title,
+             s.service_id, s.service_name, categories.category_id, categories.category_name,
+             customers.id AS customer_id, customers.name, customers.business,
+             customers.email, customers.contact, customers.state, customers.city,
+             customers.is_approve,
+             customer_emi.emi_total_amount,
+             (customer_emi.emi_total_amount - customer_emi.emi_unpaid_amount) AS emi_paid_amount,
+             customer_emi.emi_unpaid_amount, customer_emi.emi_due_date, customer_emi.emi_type,
+             customer_payment_links.link_url
+      FROM orders
+      LEFT JOIN customers ON orders.customer_id = customers.id
+      LEFT JOIN combo_packages cp ON orders.package_id = cp.cp_id
+      LEFT JOIN services s ON s.service_id = cp.cp_title
+      LEFT JOIN categories ON s.category_id = categories.category_id
+      LEFT JOIN customer_emi ON customer_emi.order_id = orders.id
+      LEFT JOIN customer_payment_links ON customer_payment_links.customer_id = orders.customer_id
+      ${whereSql}
+      ORDER BY orders.id DESC
+      LIMIT ? OFFSET ?`;
+
+    const rows: any[] = await prisma.$queryRawUnsafe(sql, ...params, Number(limit), offset);
+
+    const countRows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT COUNT(*) AS total FROM orders
+       LEFT JOIN customers ON orders.customer_id = customers.id
+       LEFT JOIN combo_packages cp ON orders.package_id = cp.cp_id
+       LEFT JOIN services s ON s.service_id = cp.cp_title
+       LEFT JOIN categories ON s.category_id = categories.category_id
+       ${whereSql}`,
+      ...params
+    );
+    const total = Number(countRows[0]?.total || 0);
+
+    res.json({
+      success: true,
+      data: serializeBigInt(rows),
+      pagination: {
+        page: Number(page),
+        limit: Number(limit),
+        total,
+        totalPages: Math.ceil(total / Number(limit)),
+      },
+    });
+  } catch (error: any) {
+    console.error('Error fetching franchise employee orders:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch orders' });
+  }
+});
+
+// Training Videos - Google Drive videos (same as old project)
+router.get('/training-videos', async (req, res) => {
+  try {
+    const videos = [
+      {
+        title: 'abnc Training Video',
+        description: 'Full training content',
+        videoUrl: 'https://drive.google.com/file/d/1EYmOBPsxN7HZ1igNbjeAtyj17WASXGYW/preview',
+      },
+      {
+        title: 'Product Category Setup',
+        description: 'How to configure product categories',
+        videoUrl: 'https://drive.google.com/file/d/1DpmUXPNO5tyGxlV3fgq8jBjkUxheJQDh/preview',
+      },
+      {
+        title: 'Lead to Invoice Flow',
+        description: 'Complete lead process with invoicing',
+        videoUrl: 'https://drive.google.com/file/d/1lBlxVZRFj63pdABzCxaJKb54gw63mIyk/preview',
+      },
+      {
+        title: 'Lead to Invoice Flow',
+        description: 'Complete lead process with invoicing',
+        videoUrl: 'https://drive.google.com/file/d/1Xkug1PkezKGWvM2GGX14VkVcvqJRBhWm/preview',
+      },
+      {
+        title: 'Lead to Invoice Flow',
+        description: 'Complete lead process with invoicing',
+        videoUrl: 'https://drive.google.com/file/d/1qvx_Ui1uj1Hmb66WIH77LAwDmmzP6Vbc/preview',
+      },
+      {
+        title: 'Lead to Invoice Flow',
+        description: 'Complete lead process with invoicing',
+        videoUrl: 'https://drive.google.com/file/d/1NzFIbPgpg9zj7uZZ55DtSDyikfz23x-W/preview',
+      },
+    ];
+
+    res.json({
+      success: true,
+      items: videos,
+      nextPageToken: null,
+    });
+  } catch (error: any) {
+    console.error('Error fetching training videos:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch training videos' });
+  }
+});
+
+// YouTube Videos - Fetch from YouTube channel (public videos)
+router.get('/youtube-videos', async (req, res) => {
+  try {
+    const { channel_id, page_token } = req.query;
+    const defaultChannelId = 'UCu1O3giDAKS8HXX-ES1dxyw';
+    const channelId = channel_id || defaultChannelId;
+
+    // YouTube channel RSS feed (public, no API key needed)
+    const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
+
+    try {
+      const response = await fetch(rssUrl);
+      if (!response.ok) {
+        throw new Error('Failed to fetch YouTube videos');
+      }
+      const xmlText = await response.text();
+
+      // Parse XML to extract video data
+      const items: any[] = [];
+      const entryRegex = /<entry>([\s\S]*?)<\/entry>/g;
+      let match;
+
+      while ((match = entryRegex.exec(xmlText)) !== null) {
+        const entry = match[1];
+        const titleMatch = entry.match(/<title>([\s\S]*?)<\/title>/);
+        const videoIdMatch = entry.match(/<yt:videoId>([\s\S]*?)<\/yt:videoId>/);
+        const publishedMatch = entry.match(/<published>([\s\S]*?)<\/published>/);
+
+        if (titleMatch && videoIdMatch) {
+          items.push({
+            id: { videoId: videoIdMatch[1] },
+            snippet: {
+              title: titleMatch[1],
+              description: '',
+              publishedAt: publishedMatch ? publishedMatch[1] : '',
+            },
+          });
+        }
+      }
+
+      res.json({
+        success: true,
+        items: items.slice(0, 12), // Limit to 12 like old project
+        nextPageToken: null,
+      });
+    } catch (error) {
+      // Fallback: return empty array if YouTube fetch fails
+      res.json({
+        success: true,
+        items: [],
+        nextPageToken: null,
+      });
+    }
+  } catch (error: any) {
+    console.error('Error fetching YouTube videos:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch YouTube videos' });
+  }
+});
+
+// Franchise All Services - services list with categories (same as old GetAllServices)
+router.get('/franchise-all-services', async (req, res) => {
+  try {
+    const { category_id, service_name } = req.query;
+
+    let sql = `
+      SELECT s.service_id, s.service_name, s.service_price, s.description,
+             s.category_id, c.category_name, s.url
+      FROM services s
+      LEFT JOIN categories c ON s.category_id = c.category_id
+      WHERE 1=1
+    `;
+    const params: any[] = [];
+
+    if (category_id && Number(category_id) !== 0) {
+      sql += ` AND s.category_id = ?`;
+      params.push(Number(category_id));
+    }
+    if (service_name) {
+      sql += ` AND s.service_name LIKE ?`;
+      params.push(`%${service_name}%`);
+    }
+    sql += ` ORDER BY c.category_name ASC, s.service_name ASC`;
+
+    const services = await prisma.$queryRawUnsafe<any[]>(sql, ...params);
+    const categories = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT category_id, category_name FROM categories ORDER BY category_name ASC`
+    );
+
+    res.json({
+      success: true,
+      data: serializeBigInt({ services, categories }),
+    });
+  } catch (error: any) {
+    console.error('Error fetching franchise all services:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch services' });
+  }
+});
+
+// Service Documents by service - for documents modal (same as old getServiceDocs)
+router.get('/service-docs-by-service/:serviceId', async (req, res) => {
+  try {
+    const serviceId = Number(req.params.serviceId);
+    const docs = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT sd_id, s_id, sd_name FROM service_docs WHERE s_id = ? ORDER BY sd_id ASC`,
+      serviceId
+    );
+    res.json({ success: true, data: serializeBigInt(docs) });
+  } catch (error: any) {
+    console.error('Error fetching service docs:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch service documents' });
+  }
+});
+
+// Service Documents - list all (same as old GetServiceDocuments)
+router.get('/service-documents', async (req, res) => {
+  try {
+    const docs = await prisma.$queryRawUnsafe<any[]>(`
+      SELECT sd.sd_id as id, sd.s_id, s.service_name, sd.sd_name,
+             DATE_FORMAT(sd.date, '%Y-%m-%d %H:%i') as doc_date
+      FROM service_docs sd
+      LEFT JOIN services s ON sd.s_id = s.service_id
+      ORDER BY sd.sd_id ASC
+    `);
+    const services = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT service_id, service_name FROM services ORDER BY service_name ASC`
+    );
+
+    res.json({
+      success: true,
+      data: serializeBigInt({ items: docs, services }),
+    });
+  } catch (error: any) {
+    console.error('Error fetching service documents:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch service documents' });
+  }
+});
+
+// Service Documents - add (same as old FMController::add)
+router.post('/service-documents', async (req, res) => {
+  try {
+    const { s_id, sd_name } = req.body;
+    if (!s_id || !sd_name) {
+      return res
+        .status(400)
+        .json({ success: false, error: 'Service and document name are required' });
+    }
+
+    const user = await prisma.users.findUnique({
+      where: { id: BigInt(req.user!.user_id) },
+      select: { company_id: true },
+    });
+
+    await prisma.service_docs.create({
+      data: {
+        s_id: Number(s_id),
+        sd_name: String(sd_name),
+        added_by: req.user!.user_id,
+        company_id: user?.company_id || '0',
+      },
+    });
+
+    res.json({ success: true, message: 'Service Document added successfully!' });
+  } catch (error: any) {
+    console.error('Error adding service document:', error);
+    res.status(500).json({ success: false, error: 'Failed to add service document' });
+  }
+});
+
+// Franchise Single Service - service details + required docs + customer info
+router.get('/franchise-single-service', async (req, res) => {
+  try {
+    const { service_id, customer_id } = req.query;
+    if (!service_id) return res.status(400).json({ success: false, error: 'service_id required' });
+
+    const services = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT * FROM services WHERE service_id = ?`,
+      Number(service_id)
+    );
+    const docs = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT sd_name FROM service_docs WHERE s_id = ? ORDER BY sd_id ASC`,
+      Number(service_id)
+    );
+    let customer: any = null;
+    if (customer_id) {
+      const cust = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT id, name, email, contact, state, city FROM customers WHERE id = ?`,
+        Number(customer_id)
+      );
+      customer = cust[0] || null;
+    }
+
+    res.json({
+      success: true,
+      data: serializeBigInt({ service: services[0] || null, docs, customer }),
+    });
+  } catch (error: any) {
+    console.error('Error fetching single service:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch service' });
+  }
+});
+
+// Franchise Work Timeline - customer_work_timeline by cust_id + service_id (FE version)
+router.get('/franchise-work-timeline', async (req, res) => {
+  try {
+    const { cust_id, service_id } = req.query;
+    if (!cust_id) return res.status(400).json({ success: false, error: 'cust_id required' });
+
+    let sql = `
+      SELECT cwt.*, cwt.id as cwt_id, users.username, users.id as user_id
+      FROM customer_work_timeline cwt
+      LEFT JOIN users ON cwt.added_by = users.id
+      WHERE cwt.cust_id = ?
+    `;
+    const params: any[] = [Number(cust_id)];
+    if (service_id) {
+      sql += ` AND cwt.service_id = ?`;
+      params.push(Number(service_id));
+    }
+    sql += ` ORDER BY cwt.id DESC`;
+
+    const data = await prisma.$queryRawUnsafe<any[]>(sql, ...params);
+    res.json({ success: true, data: serializeBigInt(data) });
+  } catch (error: any) {
+    console.error('Error fetching work timeline:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch work timeline' });
+  }
+});
+
+// Franchise Task Timeline - customer_work_timeline by task_id (modal version)
+router.get('/franchise-task-timeline', async (req, res) => {
+  try {
+    const { task_id } = req.query;
+    if (!task_id) return res.status(400).json({ success: false, error: 'task_id required' });
+
+    const data = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT cwt.*, cwt.id as cwt_id, users.username, users.id as user_id
+       FROM customer_work_timeline cwt
+       LEFT JOIN users ON cwt.added_by = users.id
+       WHERE cwt.task_id = ?
+       ORDER BY cwt.id DESC`,
+      Number(task_id)
+    );
+    res.json({ success: true, data: serializeBigInt(data) });
+  } catch (error: any) {
+    console.error('Error fetching task timeline:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch task timeline' });
+  }
+});
+
+// Franchise Customer Tasks - operation_tasks for dropdown
+router.get('/franchise-customer-tasks', async (req, res) => {
+  try {
+    const { cust_id, service_id } = req.query;
+    if (!cust_id) return res.status(400).json({ success: false, error: 'cust_id required' });
+
+    let sql = `
+      SELECT ot.task_id, ot.task_name, ot.cust_id, ot.service_id, ot.original_task_status,
+             ot.is_assign, ot.is_return, ta.task_status, ta.actual_task_status, ta.due_date,
+             u.username as assigned_to_name
+      FROM operation_tasks ot
+      LEFT JOIN task_assign ta ON ta.task_id = ot.task_id
+      LEFT JOIN users u ON ta.assign_to = u.id
+      WHERE ot.cust_id = ?
+    `;
+    const params: any[] = [Number(cust_id)];
+    if (service_id) {
+      sql += ` AND ot.service_id = ?`;
+      params.push(Number(service_id));
+    }
+    sql += ` ORDER BY ot.task_id DESC`;
+
+    const data = await prisma.$queryRawUnsafe<any[]>(sql, ...params);
+    res.json({ success: true, data: serializeBigInt(data) });
+  } catch (error: any) {
+    console.error('Error fetching customer tasks:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch tasks' });
+  }
+});
+
+// Franchise Customer Chat - messages involving this customer for a service
+router.get('/franchise-customer-chat', async (req, res) => {
+  try {
+    const { customer_id, service_id } = req.query;
+    if (!customer_id)
+      return res.status(400).json({ success: false, error: 'customer_id required' });
+
+    const custId = Number(customer_id);
+    const svcId = service_id ? Number(service_id) : null;
+
+    const data = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT cc.*,
+        CASE
+          WHEN cc.chat_to = 0 THEN COALESCE(cf.name, uf.username, 'Unknown')
+          WHEN uf.username IS NOT NULL THEN uf.username
+          ELSE COALESCE(cf.name, 'Unknown Sender')
+        END AS from_name,
+        CASE
+          WHEN cc.chat_to = 0 THEN COALESCE(ut.username, 'Customer')
+          WHEN ct.name IS NOT NULL THEN ct.name
+          ELSE COALESCE(ut.username, 'Unknown Receiver')
+        END AS to_name
+       FROM customer_chatting cc
+       LEFT JOIN users uf ON uf.id = cc.chat_from
+       LEFT JOIN users ut ON ut.id = cc.chat_to
+       LEFT JOIN customers cf ON cf.id = cc.chat_from
+       LEFT JOIN customers ct ON ct.id = cc.chat_to
+       WHERE (cc.chat_from = ? OR cc.chat_to = ?)
+         AND (? IS NULL OR cc.service_id = ?)
+       ORDER BY cc.chat_id ASC`,
+      custId,
+      custId,
+      svcId,
+      svcId
+    );
+    res.json({ success: true, data: serializeBigInt(data) });
+  } catch (error: any) {
+    console.error('Error fetching chat:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch chat' });
+  }
+});
+
+// Franchise Customer Chat - send message (chat_from = staff, chat_to = customer)
+router.post('/franchise-customer-chat', async (req, res) => {
+  try {
+    const { customer_id, service_id, chat_msg } = req.body;
+    if (!customer_id || !chat_msg) {
+      return res.status(400).json({ success: false, error: 'customer_id and chat_msg required' });
+    }
+
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO customer_chatting (chat_from, chat_to, chat_msg, service_id, date) VALUES (?, ?, ?, ?, NOW())`,
+      req.user!.user_id,
+      Number(customer_id),
+      String(chat_msg),
+      service_id ? Number(service_id) : 0
+    );
+
+    res.json({ success: true, message: 'Message sent' });
+  } catch (error: any) {
+    console.error('Error sending chat:', error);
+    res.status(500).json({ success: false, error: 'Failed to send message' });
+  }
+});
+
+// Franchise Customer Documents - docs exchanged with this customer for a service
+router.get('/franchise-customer-documents', async (req, res) => {
+  try {
+    const { customer_id, service_id } = req.query;
+    if (!customer_id)
+      return res.status(400).json({ success: false, error: 'customer_id required' });
+
+    const custId = Number(customer_id);
+    const svcId = service_id ? Number(service_id) : null;
+
+    const data = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT cd.*,
+        CASE
+          WHEN cd.cd_from = ? THEN 'sent'
+          ELSE 'received'
+        END AS doc_type
+       FROM customer_documents cd
+       WHERE cd.service_id = ?
+         AND (cd.cd_from = ? OR cd.cd_to = ?)
+       ORDER BY cd.cd_id DESC`,
+      custId,
+      svcId ?? 0,
+      custId,
+      custId
+    );
+    res.json({ success: true, data: serializeBigInt(data) });
+  } catch (error: any) {
+    console.error('Error fetching documents:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch documents' });
+  }
+});
+
+// Franchise Upload Document - staff uploads doc to customer
+router.post('/franchise-upload-document', uploadSingle, async (req, res) => {
+  try {
+    const file = req.file;
+    const { docs_name, doc_customer_id, doc_service_id } = req.body;
+    if (!file || !docs_name || !doc_customer_id) {
+      return res
+        .status(400)
+        .json({ success: false, error: 'Document name, customer and file are required' });
+    }
+
+    const ext = path.extname(file.originalname);
+    const docFileName = `${docs_name}${ext}`;
+    const destPath = path.join(process.cwd(), 'public/Docs');
+    if (!fs.existsSync(destPath)) fs.mkdirSync(destPath, { recursive: true });
+    fs.renameSync(file.path, path.join(destPath, docFileName));
+
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO customer_documents (service_id, cd_from, cd_to, cd_name, cd_doc, date) VALUES (?, ?, ?, ?, ?, NOW())`,
+      doc_service_id ? Number(doc_service_id) : 0,
+      req.user!.user_id,
+      Number(doc_customer_id),
+      String(docs_name),
+      docFileName
+    );
+
+    res.json({ success: true, message: 'Document uploaded successfully' });
+  } catch (error: any) {
+    console.error('Error uploading document:', error);
+    res.status(500).json({ success: false, error: 'Failed to upload document' });
+  }
+});
+
+// Franchise Customer EMI - payment details for service price tab
+router.get('/franchise-customer-emi', async (req, res) => {
+  try {
+    const { order_id, customer_id } = req.query;
+    let sql = `SELECT * FROM customer_emi WHERE 1=1`;
+    const params: any[] = [];
+    if (order_id) {
+      sql += ` AND order_id = ?`;
+      params.push(Number(order_id));
+    }
+    if (customer_id) {
+      sql += ` AND customer_id = ?`;
+      params.push(Number(customer_id));
+    }
+    sql += ` ORDER BY emi_id DESC`;
+
+    const data = await prisma.$queryRawUnsafe<any[]>(sql, ...params);
+    res.json({ success: true, data: serializeBigInt(data) });
+  } catch (error: any) {
+    console.error('Error fetching EMI:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch EMI details' });
+  }
+});
+
+// Franchise Update EMI - record payment (FEUpdateEMI equivalent)
+router.post(
+  '/franchise-update-emi',
+  emiProofUpload.single('payment_screenshot'),
+  async (req, res) => {
+    try {
+      const { paid_amount, emi_no, customer_id } = req.body;
+      const file = (req as any).file as Express.Multer.File | undefined;
+
+      if (!paid_amount || !emi_no || !customer_id) {
+        return res
+          .status(400)
+          .json({ success: false, error: 'paid_amount, emi_no and customer_id required' });
+      }
+
+      const emiRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT * FROM customer_emi WHERE emi_id = ?`,
+        Number(emi_no)
+      );
+      const emi = emiRows[0];
+      if (!emi) {
+        return res.status(404).json({ success: false, error: 'EMI record not found' });
+      }
+
+      const paid = Number(paid_amount);
+      const newPaid = Number(emi.emi_paid_amount || 0) + paid;
+      const newUnpaid = Math.max(0, Number(emi.emi_total_amount || 0) - newPaid);
+
+      // Save screenshot into EMI proofs store (viewable via /v1/crm/emi-proofs)
+      let screenshot: string | null = null;
+      if (file) {
+        screenshot = saveEmiProofToDisk(file, Number(emi_no)).filename;
+      }
+
+      // Insert into customer_dues
+      const custRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT added_by FROM customers WHERE id = ?`,
+        Number(customer_id)
+      );
+      const addedBy = custRows[0]?.added_by ?? req.user!.user_id;
+
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO customer_dues (emi_id, customer_id, paid_amount, unpaid_amount, payment_screenshot, date, added_by)
+       VALUES (?, ?, ?, ?, ?, NOW(), ?)`,
+        Number(emi_no),
+        Number(customer_id),
+        paid,
+        newUnpaid,
+        screenshot,
+        addedBy
+      );
+
+      // Update customer_emi
+      await prisma.$executeRawUnsafe(
+        `UPDATE customer_emi SET emi_paid_amount = ?, emi_unpaid_amount = ?, payment_screenshot = COALESCE(?, payment_screenshot), date = NOW() WHERE emi_id = ?`,
+        newPaid,
+        newUnpaid,
+        screenshot,
+        Number(emi_no)
+      );
+
+      res.json({
+        success: true,
+        message: 'EMI updated successfully',
+        emi_paid_amount: newPaid,
+        emi_unpaid_amount: newUnpaid,
+      });
+    } catch (error: any) {
+      console.error('Error updating EMI:', error);
+      res.status(500).json({ success: false, error: 'Failed to update EMI' });
+    }
+  }
+);
+
+// Service Documents - update (same as old FMController::update)
+router.put('/service-documents/:id', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { s_id, sd_name } = req.body;
+
+    await prisma.$executeRawUnsafe(
+      `UPDATE service_docs SET s_id = COALESCE(?, s_id), sd_name = COALESCE(?, sd_name), date = NOW() WHERE sd_id = ?`,
+      s_id ? Number(s_id) : null,
+      sd_name ? String(sd_name) : null,
+      id
+    );
+
+    res.json({ success: true, message: 'Service Document updated successfully!' });
+  } catch (error: any) {
+    console.error('Error updating service document:', error);
+    res.status(500).json({ success: false, error: 'Failed to update service document' });
   }
 });
 
@@ -7184,9 +10714,9 @@ router.get('/ops-employee/tasks', async (req, res) => {
     }
 
     if (search) {
-      whereExtra += ` AND (c.name LIKE ? OR c.business LIKE ? OR ot.task_name LIKE ? OR s.service_name LIKE ?)`;
-      const sp = `%${search}%`;
-      params.push(sp, sp, sp, sp);
+      whereExtra += ` AND (c.name LIKE ? OR c.business LIKE ? OR c.contact LIKE ? OR c.email LIKE ? OR ot.task_name LIKE ? OR s.service_name LIKE ? OR u.username LIKE ? OR ab.username LIKE ?)`;
+      const sp = `%${String(search).trim()}%`;
+      params.push(sp, sp, sp, sp, sp, sp, sp, sp);
     }
 
     const sql = `
@@ -7212,7 +10742,7 @@ router.get('/ops-employee/tasks', async (req, res) => {
       WHERE ta.assign_to = ? AND ta.task_status = 0
       ${whereExtra}
       ORDER BY ta.ta_id DESC
-      LIMIT 500
+      LIMIT ${req.query.limit ? Math.min(Number(req.query.limit) || 5000, 10000) : 5000}
     `;
 
     const tasks = await prisma.$queryRawUnsafe(sql, ...params);
@@ -7317,8 +10847,8 @@ router.get('/ops-employee/client-info', async (req, res) => {
 
     const result = serializeBigInt(client[0]);
     result.actual_task_status = statusRow[0]?.actual_task_status ?? null;
-    result.start_time = timeline[0]?.start_time ?? '';
-    result.end_time = timeline[0]?.end_time ?? '';
+    result.start_time = timeline[0]?.start_time ? (zor28Clock(timeline[0].start_time) ?? '') : '';
+    result.end_time = timeline[0]?.end_time ? (zor28Clock(timeline[0].end_time) ?? '') : '';
     result.work_seconds = Number(timeline[0]?.work_seconds ?? 0);
 
     return res.json({ success: true, data: result });
@@ -7406,6 +10936,37 @@ router.post('/ops-employee/stop-timer', async (req, res) => {
   }
 });
 
+// zor28: normalize work-effort clock values (HH:MM[:SS], "YYYY-MM-DD HH:MM:SS", or ISO "1970-01-01THH:MM:SS.000Z") to "HH:MM:SS"
+function zor28Clock(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  if (v instanceof Date) {
+    if (isNaN(v.getTime())) return null;
+    v = v.toISOString().slice(11, 19);
+  }
+  const str = String(v).trim();
+  if (!str) return null;
+  let m = str.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/);
+  if (!m) m = str.match(/[T ](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?/);
+  if (!m) return null;
+  const h = Number(m[1]),
+    mi = Number(m[2]),
+    se = Number(m[3] || 0);
+  if (h > 23 || mi > 59 || se > 59) return null;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(h)}:${pad(mi)}:${pad(se)}`;
+}
+function zor28Seconds(start: unknown, end: unknown): number {
+  const a = zor28Clock(start),
+    b = zor28Clock(end);
+  if (!a || !b) return 0;
+  const toSec = (t: string) => {
+    const [h, mi, se] = t.split(':').map(Number);
+    return h * 3600 + mi * 60 + se;
+  };
+  const d = toSec(b) - toSec(a);
+  return Number.isFinite(d) && d > 0 ? d : 0;
+}
+
 // OE: Add work effort / update status + insert work timeline
 router.post('/ops-employee/add-work-effort', async (req, res) => {
   try {
@@ -7455,14 +11016,11 @@ router.post('/ops-employee/add-work-effort', async (req, res) => {
       );
     }
 
-    // Calculate work seconds
-    let finalSeconds = 0;
-    if (start_time && end_time) {
-      const today = new Date().toISOString().split('T')[0];
-      const s = new Date(`${today} ${start_time}`).getTime();
-      const e = new Date(`${today} ${end_time}`).getTime();
-      finalSeconds = Math.max(0, Math.floor((e - s) / 1000));
-    }
+    // Calculate work seconds (accepts HH:MM:SS or ISO start/end; never NaN)
+    let finalSeconds = start_time && end_time ? zor28Seconds(start_time, end_time) : 0;
+    if (!Number.isFinite(finalSeconds) || finalSeconds < 0) finalSeconds = 0;
+    const startClock = zor28Clock(start_time);
+    const endClock = zor28Clock(end_time);
 
     const now = new Date();
     const dateStr = now.toISOString().split('T')[0];
@@ -7477,8 +11035,8 @@ router.post('/ops-employee/add-work-effort', async (req, res) => {
       statusNum,
       userId,
       serviceId,
-      start_time || null,
-      end_time || null,
+      startClock,
+      endClock,
       finalSeconds,
       dateStr,
       timeStr,
@@ -7596,6 +11154,74 @@ router.get('/ops-employee/work-timeline', async (req, res) => {
     return res.json({ success: true, data: serializeBigInt(rows) });
   } catch (err: any) {
     console.error('Work timeline error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// OE: Update a timeline entry's full comment (`customer_work_timeline.work`)
+router.patch('/ops-employee/work-timeline/:id', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ success: false, message: 'Valid timeline entry id required' });
+    }
+    const rawWork = req.body?.work;
+    if (typeof rawWork !== 'string') {
+      return res.status(400).json({ success: false, message: 'Comment text is required' });
+    }
+    const work = rawWork.trim();
+    if (!work) {
+      return res.status(400).json({ success: false, message: 'Comment cannot be empty' });
+    }
+    if (work.length > 500) {
+      return res
+        .status(400)
+        .json({ success: false, message: 'Comment cannot exceed 500 characters' });
+    }
+
+    const existingRows: any[] = (await prisma.$queryRawUnsafe(
+      `SELECT id, task_id, work FROM customer_work_timeline WHERE id = ? LIMIT 1`,
+      id
+    )) as any[];
+    if (!existingRows.length) {
+      return res.status(404).json({ success: false, message: 'Timeline entry not found' });
+    }
+
+    await prisma.$executeRawUnsafe(
+      `UPDATE customer_work_timeline SET work = ? WHERE id = ?`,
+      work,
+      id
+    );
+
+    const updatedRows: any[] = (await prisma.$queryRawUnsafe(
+      `SELECT cwt.id, cwt.cust_id, cwt.task_id, cwt.work, cwt.status, cwt.added_by, cwt.service_id, cwt.start_time, cwt.end_time, cwt.work_seconds, cwt.date, cwt.time, u.username
+       FROM customer_work_timeline cwt
+       LEFT JOIN users u ON u.id = cwt.added_by
+       WHERE cwt.id = ?
+       LIMIT 1`,
+      id
+    )) as any[];
+
+    const actor = req.user;
+    void recordAuditLog({
+      actorId: actor?.user_id,
+      actorEmail: actor?.email,
+      actorName: actor?.username,
+      actorRole: actor?.role_name,
+      actorSource: actor?.user_source,
+      action: 'task_timeline.update_comment',
+      module: 'Operations',
+      summary: `Updated comment on timeline #${id} (task #${Number(existingRows[0].task_id)})`,
+      statusCode: 200,
+      resource: 'customer_work_timeline',
+      resourceId: String(id),
+      oldState: { work: existingRows[0].work },
+      newState: { work },
+    });
+
+    return res.json({ success: true, data: serializeBigInt(updatedRows[0]) });
+  } catch (err: any) {
+    console.error('Update work timeline comment error:', err);
     return res.status(500).json({ success: false, message: err.message });
   }
 });
@@ -7748,6 +11374,289 @@ router.delete('/internal-tasks/:id', async (req, res) => {
   } catch (error: any) {
     console.error('Error deleting internal task:', error?.message || error);
     return res.status(500).json({ success: false, error: 'Failed to delete task' });
+  }
+});
+
+// ─── Franchise Partner — Inquiry Form Link (old partner_refs / InquiryFormm) ──
+router.get('/franchise-partner-inquiry-link', async (req, res) => {
+  try {
+    const userId = Number(req.user!.user_id);
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT id, code, url FROM partner_refs WHERE user_id = ? ORDER BY id DESC LIMIT 1`,
+      userId
+    );
+    res.json({ success: true, data: serializeBigInt(rows[0] || null) });
+  } catch (error: any) {
+    console.error('Error fetching partner inquiry link:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch inquiry link' });
+  }
+});
+
+// ─── Facebook Leads Import (old FacebookLeadController port) ──────────────
+const FB_PAGE_ID = '331073667670323';
+const FB_GRAPH = 'https://graph.facebook.com/v19.0';
+
+async function getFacebookPageToken(): Promise<string | null> {
+  let rows: any[] = [];
+  try {
+    rows = (await prisma.$queryRawUnsafe(
+      `SELECT access_token FROM social_accounts WHERE platform = 'facebook' ORDER BY id DESC LIMIT 1`
+    )) as any[];
+  } catch {}
+  return (
+    rows[0]?.access_token ||
+    process.env.FACEBOOK_PAGE_ACCESS_TOKEN ||
+    process.env.META_ACCESS_TOKEN ||
+    null
+  );
+}
+
+// GET /v1/crm/facebook-import-leads — fetch all leadgen forms + leads, store in leads/lead_answers
+router.get('/facebook-import-leads', async (req, res) => {
+  try {
+    const accessToken = await getFacebookPageToken();
+    if (!accessToken) {
+      return res.status(500).json({
+        success: false,
+        error:
+          'Facebook token not found. Add it in social_accounts or FACEBOOK_PAGE_ACCESS_TOKEN env.',
+      });
+    }
+
+    const companyId = 'ETax1';
+    const addedBy = 2000;
+    let totalInserted = 0;
+    const errors: string[] = [];
+
+    const formsRes = await fetch(
+      `${FB_GRAPH}/${FB_PAGE_ID}/leadgen_forms?access_token=${accessToken}`
+    );
+    if (!formsRes.ok) {
+      const body = await formsRes.text();
+      console.error('FB leadgen_forms failed:', formsRes.status, body);
+      return res.status(502).json({ success: false, error: 'Failed to fetch Facebook lead forms' });
+    }
+    const forms = (await formsRes.json())?.data || [];
+
+    for (const form of forms) {
+      const formId = form.id;
+      const formName = form.name || 'Unknown';
+
+      const leadsRes = await fetch(`${FB_GRAPH}/${formId}/leads?access_token=${accessToken}`);
+      if (!leadsRes.ok) {
+        errors.push(`Form ${formName}: ${leadsRes.status}`);
+        continue;
+      }
+      const leads = (await leadsRes.json())?.data || [];
+
+      for (const lead of leads) {
+        const fieldData: any[] = lead.field_data || [];
+        let name = '';
+        let email = '';
+        let contact = '';
+        let state = 'NA';
+        let city = 'NA';
+        let leadNote = '';
+        const fbQuestions: { question: string; answer: string; field_name: string }[] = [];
+
+        const standardFields = [
+          'full name',
+          'full_name',
+          'name',
+          'first_name',
+          'email',
+          'email_address',
+          'phone',
+          'phone_number',
+          'state',
+          'city',
+          'town/city',
+          'lead_note',
+        ];
+
+        for (const field of fieldData) {
+          const originalName = field.name || '';
+          const fieldName = String(originalName).toLowerCase().trim();
+          const value = field.values?.[0] ?? '';
+
+          switch (fieldName) {
+            case 'full name':
+            case 'full_name':
+            case 'name':
+            case 'first_name':
+              name = value;
+              break;
+            case 'email':
+            case 'email_address':
+              email = value;
+              break;
+            case 'phone':
+            case 'phone_number': {
+              const digits = String(value).replace(/\D/g, '');
+              contact = digits.slice(-10);
+              break;
+            }
+            case 'state':
+              state = value;
+              break;
+            case 'city':
+            case 'town/city':
+              city = value;
+              break;
+            case 'lead_note':
+              leadNote = value;
+              break;
+          }
+
+          if (originalName && !standardFields.includes(fieldName)) {
+            fbQuestions.push({
+              question: originalName,
+              answer: String(value),
+              field_name: fieldName,
+            });
+          }
+        }
+
+        if (!contact || contact.length !== 10) continue;
+
+        const exists: any[] = await prisma.$queryRawUnsafe(
+          `SELECT id FROM leads WHERE contact = ? AND service = ? LIMIT 1`,
+          contact,
+          formName
+        );
+        if (exists.length > 0) continue;
+
+        const maxLead: any[] = await prisma.$queryRawUnsafe(
+          `SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM leads`
+        );
+        const leadId = Number(maxLead[0]?.next_id || 1);
+        await prisma.$executeRawUnsafe(
+          `INSERT INTO leads (id, name, email, contact, service, state, city, lead_note, added_by, lead_type, company_id, is_assign, source, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 'Facebook', NOW(), NOW())`,
+          leadId,
+          name || 'NA',
+          email || 'na@gmail.com',
+          contact,
+          formName,
+          state || 'NA',
+          city || 'NA',
+          leadNote || '',
+          addedBy,
+          companyId
+        );
+
+        for (const q of fbQuestions) {
+          const maxAns: any[] = await prisma.$queryRawUnsafe(
+            `SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM lead_answers`
+          );
+          await prisma.$executeRawUnsafe(
+            `INSERT INTO lead_answers (id, lead_id, question, answer, field_name, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, NOW(), NOW())`,
+            Number(maxAns[0]?.next_id || 1),
+            leadId,
+            q.question,
+            q.answer,
+            q.field_name
+          );
+        }
+        totalInserted++;
+      }
+    }
+
+    res.json({
+      success: true,
+      message: `Facebook leads imported. ${totalInserted} new lead(s) added.`,
+      inserted: totalInserted,
+      forms: forms.length,
+      errors: errors.length ? errors : undefined,
+    });
+  } catch (error: any) {
+    console.error('Facebook lead import error:', error);
+    res.status(500).json({ success: false, error: error.message || 'Facebook import failed' });
+  }
+});
+
+// GET /v1/crm/facebook-lead-questions?lead_id= — custom FB questions for a lead
+router.get('/facebook-lead-questions', async (req, res) => {
+  try {
+    const leadId = Number(req.query.lead_id);
+    if (!leadId) {
+      return res.status(400).json({ success: false, error: 'lead_id is required' });
+    }
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT id, lead_id, question, answer, field_name, created_at FROM lead_answers WHERE lead_id = ? ORDER BY id ASC`,
+      leadId
+    );
+    res.json({ success: true, data: serializeBigInt(rows) });
+  } catch (error: any) {
+    console.error('Error fetching facebook lead questions:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch questions' });
+  }
+});
+
+// POST /v1/crm/facebook-refresh-token — exchange short token for long-lived page token (old refreshFacebookToken)
+router.post('/facebook-refresh-token', async (req, res) => {
+  try {
+    const appId = process.env.FACEBOOK_APP_ID;
+    const appSecret = process.env.FACEBOOK_APP_SECRET;
+    const shortToken = process.env.FACEBOOK_TOKEN;
+    const pageId = process.env.FACEBOOK_PAGE_ID;
+    if (!appId || !appSecret || !shortToken) {
+      return res.status(400).json({
+        success: false,
+        error: 'Set FACEBOOK_APP_ID, FACEBOOK_APP_SECRET and FACEBOOK_TOKEN in apps/api/.env',
+      });
+    }
+
+    const tokenRes = await fetch(
+      `https://graph.facebook.com/v18.0/oauth/access_token?grant_type=fb_exchange_token&client_id=${appId}&client_secret=${appSecret}&fb_exchange_token=${shortToken}`
+    );
+    const tokenData = await tokenRes.json();
+    const longToken = tokenData?.access_token;
+    if (!longToken) {
+      return res.status(502).json({
+        success: false,
+        error: 'Token exchange failed: ' + JSON.stringify(tokenData),
+      });
+    }
+
+    const pagesRes = await fetch(
+      `https://graph.facebook.com/v18.0/me/accounts?access_token=${longToken}`
+    );
+    const pagesData = await pagesRes.json();
+    const pages: any[] = pagesData?.data || [];
+    const page = pageId ? pages.find((pg) => String(pg.id) === String(pageId)) : pages[0];
+    const pageToken = page?.access_token;
+    if (!pageToken) {
+      return res.status(502).json({
+        success: false,
+        error: 'Page access token not found for configured page',
+      });
+    }
+
+    const existing: any[] = await prisma.$queryRawUnsafe(
+      `SELECT id FROM social_accounts WHERE platform = 'facebook' ORDER BY id DESC LIMIT 1`
+    );
+    if (existing.length > 0) {
+      await prisma.$executeRawUnsafe(
+        `UPDATE social_accounts SET account_id = ?, access_token = ?, updated_at = NOW() WHERE id = ?`,
+        String(page.id || pageId || ''),
+        pageToken,
+        Number(existing[0].id)
+      );
+    } else {
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO social_accounts (user_id, platform, account_id, access_token, created_at, updated_at)
+         VALUES (0, 'facebook', ?, ?, NOW(), NOW())`,
+        String(page.id || pageId || ''),
+        pageToken
+      );
+    }
+
+    res.json({ success: true, message: 'Facebook page token refreshed and saved.' });
+  } catch (error: any) {
+    console.error('Facebook token refresh error:', error);
+    res.status(500).json({ success: false, error: error.message || 'Token refresh failed' });
   }
 });
 

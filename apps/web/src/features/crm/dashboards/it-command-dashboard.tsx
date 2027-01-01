@@ -313,29 +313,36 @@ export default function ItCommandDashboard() {
       {/* KPI Overview */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-          <p className="text-xs font-bold text-slate-500 uppercase">Tech Pipeline</p>
-          <p className="font-display font-bold text-2xl text-brand-navy mt-1">₹19.5 Lakh</p>
+          <p className="text-xs font-bold text-slate-500 uppercase">Client Meetings</p>
+          <p className="font-display font-bold text-2xl text-brand-navy mt-1">{meetings.length}</p>
           <p className="text-[11px] text-emerald-600 font-semibold mt-1">
-            3 Discovery Calls Active
+            {leads.length} tech leads in pipeline
           </p>
         </div>
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
           <p className="text-xs font-bold text-slate-500 uppercase">Quotations Sent</p>
-          <p className="font-display font-bold text-2xl text-purple-700 mt-1">₹5.0 Lakh</p>
-          <p className="text-[11px] text-slate-400 mt-1">FinPulse Logistics Fleet System</p>
+          <p className="font-display font-bold text-2xl text-purple-700 mt-1">
+            ₹
+            {quotations
+              .reduce((s, q) => s + (Number(q.totalAmount) || 0), 0)
+              .toLocaleString('en-IN')}
+          </p>
+          <p className="text-[11px] text-slate-400 mt-1">{quotations.length} quotations</p>
         </div>
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
           <p className="text-xs font-bold text-slate-500 uppercase">Active Projects</p>
           <p className="font-display font-bold text-2xl text-[#0084D1] mt-1">
             {projects.length} In Progress
           </p>
-          <p className="text-[11px] text-slate-400 mt-1">Apex Commodities + ETaxwala 2.0</p>
+          <p className="text-[11px] text-slate-400 mt-1">Live project tracker</p>
         </div>
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-          <p className="text-xs font-bold text-slate-500 uppercase">API Health & Uptime</p>
-          <p className="font-display font-bold text-2xl text-emerald-600 mt-1">99.9% Uptime</p>
+          <p className="text-xs font-bold text-slate-500 uppercase">System Health</p>
+          <p className="font-display font-bold text-2xl text-emerald-600 mt-1">
+            {telemetry?.server.status || '—'}
+          </p>
           <p className="text-[11px] text-emerald-600 font-semibold mt-1">
-            PostgreSQL & WebSockets Live
+            {telemetry ? `Uptime ${telemetry.server.uptime}` : 'Telemetry offline'}
           </p>
         </div>
       </div>

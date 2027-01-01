@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../config/db.js';
+import { isHiddenStaff } from '../config/hidden-staff.js';
 import { reqHas } from '../rbac/route-guard.js';
 import {
   getCallStats,
@@ -257,17 +258,19 @@ router.get(
 router.get('/staff', verifyJWT, requireRole(CALL_MANAGERS), async (req: Request, res: Response) => {
   try {
     const rows: any[] = await prisma.$queryRaw`
-        SELECT u.id, u.username AS name, u.user_type AS role_id
+        SELECT u.id, u.username AS name, u.user_type AS role_id, u.email
         FROM users u
-        WHERE (u.user_type = 6 AND u.status = 1)
-           OR EXISTS (SELECT 1 FROM call_history ch WHERE ch.user_id = u.id)
+        WHERE u.status = 1
+          AND ((u.user_type = 6) OR EXISTS (SELECT 1 FROM call_history ch WHERE ch.user_id = u.id))
         ORDER BY u.username ASC
       `;
-    const staff = rows.map((r) => ({
-      id: Number(r.id),
-      name: r.name || `User #${Number(r.id)}`,
-      role_id: Number(r.role_id ?? 6),
-    }));
+    const staff = rows
+      .filter((r) => !isHiddenStaff(r.email))
+      .map((r) => ({
+        id: Number(r.id),
+        name: r.name || `User #${Number(r.id)}`,
+        role_id: Number(r.role_id ?? 6),
+      }));
     res.json({ success: true, data: staff });
   } catch (err) {
     console.error('staff list failed:', (err as Error).message);

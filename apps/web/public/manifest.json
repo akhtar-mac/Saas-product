@@ -64,6 +64,13 @@
   "screenshots": [],
   "shortcuts": [
     {
+      "name": "My Workspace",
+      "short_name": "Workspace",
+      "description": "Attendance, leave and documents",
+      "url": "/crm/me",
+      "icons": [{ "src": "/icons/icon-192x192.png", "sizes": "192x192" }]
+    },
+    {
       "name": "Book Appointment",
       "short_name": "Appointment",
       "description": "Book a free consultation",

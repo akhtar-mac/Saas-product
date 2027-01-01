@@ -4,46 +4,32 @@ import { Users, FolderLock, Layers, Calendar, FileCheck2, Package, BookOpen } fr
 
 export default function AdminDashboard() {
   const [stats, setStats] = useState({
-    totalLeads: 17281,
-    totalCustomers: 1373,
-    totalTasks: 4911,
-    totalServices: 257,
-    totalAppointments: 107,
+    totalLeads: 0,
+    totalCustomers: 0,
+    totalTasks: 0,
+    totalServices: 0,
+    totalAppointments: 0,
   });
+  const [categories, setCategories] = useState<
+    { category_id: number; category_name: string; services_count?: number; orders_count?: number }[]
+  >([]);
 
   useEffect(() => {
     fetch('/v1/crm/stats')
       .then((res) => res.json())
       .then((data) => {
         if (data?.success && data.data) {
-          setStats(data.data);
+          setStats((prev) => ({ ...prev, ...data.data }));
         }
       })
       .catch(() => {});
+    fetch('/v1/crm/categories')
+      .then((res) => res.json())
+      .then((data) => {
+        if (data?.success && Array.isArray(data.data)) setCategories(data.data);
+      })
+      .catch(() => {});
   }, []);
-
-  const categories = [
-    { name: 'Business Registration', servicesCount: 42, activeOrders: 820, status: 'Active' },
-    { name: 'Taxation & GST Returns', servicesCount: 38, activeOrders: 640, status: 'Active' },
-    {
-      name: 'Licenses & Government Approvals',
-      servicesCount: 29,
-      activeOrders: 310,
-      status: 'Active',
-    },
-    {
-      name: 'Intellectual Property (IP & Trademark)',
-      servicesCount: 24,
-      activeOrders: 290,
-      status: 'Active',
-    },
-    {
-      name: 'Accounting & Statutory Audit',
-      servicesCount: 18,
-      activeOrders: 144,
-      status: 'Active',
-    },
-  ];
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
@@ -78,7 +64,7 @@ export default function AdminDashboard() {
           {
             title: 'Service Catalog Items',
             value: `${stats.totalServices} Services`,
-            sub: 'Across 8 Categories',
+            sub: `Across ${categories.length} categories`,
             icon: Package,
             color: '#003A66',
             bg: 'rgba(0,58,102,0.08)',
@@ -86,7 +72,7 @@ export default function AdminDashboard() {
           {
             title: 'Active Customer Accounts',
             value: `${stats.totalCustomers} Accounts`,
-            sub: '98.4% verified KYC',
+            sub: 'Registered client accounts',
             icon: Users,
             color: '#059669',
             bg: 'rgba(5,150,105,0.08)',
@@ -168,7 +154,7 @@ export default function AdminDashboard() {
             <span className="text-xs font-bold text-slate-700 group-hover:text-emerald-700">
               Services
             </span>
-            <span className="text-[10px] text-slate-400">Manage 257 services</span>
+            <span className="text-[10px] text-slate-400">Manage services</span>
           </Link>
           <Link
             to="/crm/manage-packages"
@@ -228,9 +214,7 @@ export default function AdminDashboard() {
             <h3 className="font-display font-bold text-base text-slate-800">
               Service Categories & Catalog Architecture
             </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Live catalog linked with 257 services in PostgreSQL
-            </p>
+            <p className="text-xs text-slate-400 mt-0.5">Live service catalog from database</p>
           </div>
           <span className="badge badge-navy">Catalog Active</span>
         </div>
@@ -246,17 +230,24 @@ export default function AdminDashboard() {
               </tr>
             </thead>
             <tbody>
-              {categories.map((cat, idx) => (
-                <tr key={idx}>
-                  <td className="font-bold text-slate-800 text-xs">{cat.name}</td>
+              {categories.length === 0 && (
+                <tr>
+                  <td colSpan={4} className="text-center text-xs text-slate-400 py-8">
+                    No categories found.
+                  </td>
+                </tr>
+              )}
+              {categories.map((cat) => (
+                <tr key={cat.category_id}>
+                  <td className="font-bold text-slate-800 text-xs">{cat.category_name}</td>
                   <td className="text-xs font-mono text-brand-navy font-bold">
-                    {cat.servicesCount} services
+                    {cat.services_count ?? 0} services
                   </td>
                   <td className="text-xs text-slate-600 font-semibold">
-                    {cat.activeOrders} orders
+                    {cat.orders_count ?? 0} orders
                   </td>
                   <td className="text-right">
-                    <span className="badge badge-green text-xs font-semibold">{cat.status}</span>
+                    <span className="badge badge-green text-xs font-semibold">Active</span>
                   </td>
                 </tr>
               ))}

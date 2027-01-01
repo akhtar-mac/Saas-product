@@ -26,6 +26,8 @@ import {
 import { holidaysBetween, hrmsTables, leavesQuery, loadOne, upsertProfile } from './hrms-data.js';
 import { audit, h, HttpError, meOf, tablesMissing } from './hrms-http.js';
 import { leaveUsedByType, leaveDaysFor, monthCalendar } from './hrms-service.js';
+import { assertLeaveBalance, leaveBalances } from './attendance-data.js';
+import essRoutes, { afterLeaveApplied } from './ess.routes.js';
 import { resolveStaffPhoto, saveStaffPhoto, staffPhotoUpload } from './staff-photos.js';
 
 const router = Router();
@@ -189,17 +191,22 @@ router.post(
 );
 
 /** Streams a staff photo to any signed-in staff member (ID cards, lists). */
+const streamStaffPhoto = async (req: any, res: any, filename: string) => {
+  await meOf(req);
+  const f = resolveStaffPhoto(filename);
+  if (!f) throw new HttpError(404, 'Photo not found.');
+  res.setHeader('Content-Type', f.contentType);
+  res.setHeader('Cache-Control', 'private, max-age=600');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  fs.createReadStream(f.fullPath).pipe(res);
+};
+router.get(
+  '/photo',
+  h((req, res) => streamStaffPhoto(req, res, String(req.query.name || '')))
+);
 router.get(
   '/photo/:filename',
-  h(async (req, res) => {
-    await meOf(req);
-    const f = resolveStaffPhoto(req.params.filename);
-    if (!f) throw new HttpError(404, 'Photo not found.');
-    res.setHeader('Content-Type', f.contentType);
-    res.setHeader('Cache-Control', 'private, max-age=600');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    fs.createReadStream(f.fullPath).pipe(res);
-  })
+  h((req, res) => streamStaffPhoto(req, res, req.params.filename))
 );
 
 router.get(
@@ -245,11 +252,14 @@ router.get(
     const { row } = await myRow(req);
     const year = Number(req.query.year) || Number(todayIST().slice(0, 4));
     const who = { source: row.source, id: row.id };
+    const balances = await leaveBalances(who, year);
     res.json({
       success: true,
       data: {
         requests: await leavesQuery({ who }),
         used_by_type: await leaveUsedByType(who, year),
+        balances: balances.rows,
+        quotas_ready: balances.quotas_ready,
         year,
         tables_ready: (await hrmsTables()).leaves,
       },
@@ -276,6 +286,7 @@ router.post(
     const { days } = await leaveDaysFor(row, body.from_date, body.to_date, body.is_half_day);
     if (days <= 0)
       throw new HttpError(400, 'These dates are all week offs or holidays — no leave needed.');
+    await assertLeaveBalance(who, body.leave_type, Number(body.from_date.slice(0, 4)), days);
     const result: any = await prisma.$executeRawUnsafe(
       `INSERT INTO hr_leave_requests
          (user_source, user_id, user_name, leave_type, from_date, to_date, is_half_day, half_day_slot, total_days, reason, status)
@@ -301,6 +312,13 @@ router.post(
       resourceId: created?.id,
       summary: `Applied for ${days} day(s) ${body.leave_type} leave`,
       newState: { ...body, total_days: days },
+    });
+    await afterLeaveApplied(me, who, {
+      id: created?.id,
+      leave_type: body.leave_type,
+      days,
+      from: body.from_date,
+      to: body.to_date,
     });
     res.status(201).json({ success: true, data: created, inserted: Number(result) });
   })
@@ -332,5 +350,7 @@ router.post(
     res.json({ success: true });
   })
 );
+
+router.use('/ess', essRoutes);
 
 export default router;

@@ -35,6 +35,7 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
   const [proofPreview, setProofPreview] = useState<string | null>(null);
   const [utrNumber, setUtrNumber] = useState('');
   const [copiedUpi, setCopiedUpi] = useState(false);
+  const [copiedPhone, setCopiedPhone] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -75,8 +76,13 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
     }
   };
 
-  const copyToClipboard = (text: string) => {
+  const copyToClipboard = (text: string, kind: 'upi' | 'phone' = 'upi') => {
     navigator.clipboard.writeText(text);
+    if (kind === 'phone') {
+      setCopiedPhone(true);
+      setTimeout(() => setCopiedPhone(false), 2000);
+      return;
+    }
     setCopiedUpi(true);
     setTimeout(() => setCopiedUpi(false), 2000);
   };
@@ -92,14 +98,14 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
     e.preventDefault();
     setErrorMsg(null);
 
-    if (!selectedProofFile) {
-      setErrorMsg('Mandatory payment screenshot receipt is required as proof.');
+    if (!utrNumber.trim()) {
+      setErrorMsg('UTR / transaction reference number is required to mark this request as paid.');
       return;
     }
 
     if (isInsufficientFloat) {
       setErrorMsg(
-        `Insufficient Float Balance! Current balance is ₹${walletBalance?.toLocaleString('en-IN')}, required is ₹${reqAmount.toLocaleString('en-IN')}. Please request Admin to Top Up.`
+        `Insufficient Accounts Float Balance. Available: ₹${walletBalance?.toLocaleString('en-IN')}. Required: ₹${reqAmount.toLocaleString('en-IN')}. Ask Admin to top up the Accounts float before recording this payment.`
       );
       return;
     }
@@ -108,8 +114,8 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
 
     try {
       const formData = new FormData();
-      formData.append('paymentProof', selectedProofFile);
-      if (utrNumber.trim()) formData.append('utrNumber', utrNumber.trim());
+      if (selectedProofFile) formData.append('paymentProof', selectedProofFile);
+      formData.append('utrNumber', utrNumber.trim());
 
       const res = await fetch(`${API_BASE}/v1/disbursements/requests/${request.id}/fulfill`, {
         method: 'POST',
@@ -151,7 +157,7 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
                 Fulfill Disbursement Payment
               </h3>
               <p className="text-xs text-slate-500 font-medium">
-                Pay to attached QR/UPI & attach receipt proof for Admin audit
+                Pay to attached QR/UPI, enter the UTR, and attach a screenshot if you have one
               </p>
             </div>
           </div>
@@ -222,8 +228,9 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
                 <AlertTriangle className="w-4 h-4 text-amber-600" /> Insufficient Expense Float
               </p>
               <p>
-                Your accounts balance is lower than ₹{reqAmount.toLocaleString('en-IN')}. Please ask
-                Admin to top up your float before fulfilling this payment.
+                Your accounts float is ₹{(walletBalance ?? 0).toLocaleString('en-IN')}, which is
+                below ₹{reqAmount.toLocaleString('en-IN')}. Ask Admin to top up the float before
+                recording this payment. The balance check stays in place until funds are added.
               </p>
             </div>
           )}
@@ -234,7 +241,7 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
               Staff Recipient Details
             </span>
 
-            {request.upiId ? (
+            {request.upiId && (
               <div className="space-y-1.5">
                 <label className="text-[11px] text-slate-600 font-medium block">
                   Scan / Pay to UPI ID:
@@ -245,7 +252,7 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => copyToClipboard(request.upiId!)}
+                    onClick={() => copyToClipboard(request.upiId!, 'upi')}
                     className="px-2.5 py-1 rounded-lg bg-[#1B365D] hover:bg-[#152a48] text-white text-[11px] font-bold transition-all flex items-center gap-1"
                   >
                     {copiedUpi ? (
@@ -260,7 +267,35 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
                   </button>
                 </div>
               </div>
-            ) : request.qrCodeUrl ? (
+            )}
+            {request.payeePhone && (
+              <div className="space-y-1.5">
+                <label className="text-[11px] text-slate-600 font-medium block">
+                  Pay to phone number:
+                </label>
+                <div className="flex items-center justify-between bg-slate-50 px-3 py-2 rounded-xl border border-slate-200">
+                  <span className="font-mono font-bold text-sm text-[#1B365D] select-all">
+                    {request.payeePhone}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => copyToClipboard(request.payeePhone!, 'phone')}
+                    className="px-2.5 py-1 rounded-lg bg-[#1B365D] hover:bg-[#152a48] text-white text-[11px] font-bold transition-all flex items-center gap-1"
+                  >
+                    {copiedPhone ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" /> Copied!
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" /> Copy Phone
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+            {request.qrCodeUrl && (
               <div className="space-y-2 text-center">
                 <label className="text-[11px] text-slate-600 font-medium block text-left">
                   Scan QR Code with Phone / Banking App:
@@ -278,18 +313,14 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
                   Click image to view in new tab or scan directly from screen
                 </p>
               </div>
-            ) : null}
+            )}
           </div>
 
-          {/* Mandatory Payment Proof Attachment */}
+          {/* Optional Payment Proof Attachment */}
           <div className="space-y-2">
             <label className="font-bold text-slate-700 flex items-center justify-between">
-              <span>
-                Upload Payment Screenshot Receipt <span className="text-rose-500">*</span>
-              </span>
-              <span className="text-[10px] text-slate-400 font-normal">
-                Compulsory proof for audit
-              </span>
+              <span>Upload Payment Screenshot Receipt</span>
+              <span className="text-[10px] text-slate-400 font-normal">Optional</span>
             </label>
 
             <input
@@ -345,7 +376,7 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
           {/* UTR Number */}
           <div>
             <label className="font-bold text-slate-700 block mb-1.5">
-              UTR / Transaction Reference Number (Optional)
+              UTR / Transaction Reference Number <span className="text-rose-500">*</span>
             </label>
             <input
               type="text"
@@ -369,7 +400,7 @@ export const FulfillPaymentModal: React.FC<FulfillPaymentModalProps> = ({
           <button
             type="submit"
             onClick={handleSubmit}
-            disabled={submitting || !selectedProofFile || isInsufficientFloat}
+            disabled={submitting || !utrNumber.trim() || isInsufficientFloat}
             className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-extrabold text-xs transition-all shadow-md shadow-emerald-900/15 disabled:opacity-50 flex items-center gap-2 active:scale-98 cursor-pointer"
           >
             {submitting ? 'Recording Fulfillment...' : 'Confirm & Disburse Payment'}

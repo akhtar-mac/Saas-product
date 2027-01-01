@@ -1,0 +1,130 @@
+# Push to hostinger builds the CRM and deploys it to Hostinger.
+# The checkout is complete so scripts/hostinger/build-release.mjs labels the
+# release from git rev-parse of the deployed commit.
+name: Deploy etaxwala.in
+
+on:
+  push:
+    branches: [hostinger]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to deploy (branch, tag, or SHA). Empty uses the selected branch.
+        required: false
+        type: string
+        default: ''
+      override_db_env_gate:
+        description: >-
+          Continue even if the diff touches Prisma schema, SQL, migrations, or env
+          examples. Tests still run. This workflow never applies schema changes.
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-etaxwala-in
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Build, test, and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+
+      - name: Record deployed commit
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Check deploy scripts
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y shellcheck
+          shellcheck scripts/hostinger/*.sh scripts/hostinger/lib/*.sh
+          bash scripts/hostinger/test-deploy-dry-run.sh
+
+      - name: Block database and env changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          OVERRIDE_DB_ENV_GATE: ${{ github.event_name == 'workflow_dispatch' && inputs.override_db_env_gate && '1' || '0' }}
+        run: bash scripts/hostinger/check-db-env-gate.sh
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        run: pnpm --filter @etaxwala/api db:generate
+
+      - name: Test web
+        run: pnpm --filter @etaxwala/web test
+
+      - name: Test API
+        run: pnpm --filter @etaxwala/api test
+
+      - name: Build Hostinger release
+        run: node scripts/hostinger/build-release.mjs --api-url https://api.etaxwala.in --site-url https://etaxwala.in
+
+      - name: Decide whether the API changed
+        id: api
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if bash scripts/hostinger/api-changed.sh >"$RUNNER_TEMP/api-plan.txt"; then
+            echo "deploy=1" >>"$GITHUB_OUTPUT"
+          else
+            echo "deploy=0" >>"$GITHUB_OUTPUT"
+          fi
+          cat "$RUNNER_TEMP/api-plan.txt"
+
+      - name: Deploy to Hostinger
+        env:
+          HOSTINGER_SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_PORT: ${{ secrets.HOSTINGER_PORT }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          HOSTINGER_KNOWN_HOSTS: ${{ secrets.HOSTINGER_KNOWN_HOSTS }}
+          SKIP_API: ${{ steps.api.outputs.deploy == '1' && '0' || '1' }}
+        run: bash scripts/hostinger/deploy.sh --release-dir release
+
+  tag:
+    name: Tag the live release
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout deployed commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.deploy.outputs.sha }}
+          fetch-depth: 1
+          fetch-tags: true
+
+      - name: Push live tag
+        run: bash scripts/hostinger/tag-live-release.sh

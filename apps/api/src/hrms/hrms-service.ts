@@ -80,6 +80,13 @@ export async function monthCalendar(staff: StaffRow, month: string) {
     .filter((d) => (ATTENDANCE_STATUSES as readonly string[]).includes(d.status) && d.date <= today)
     .map((d) => ({ date: d.date, status: d.status as AttendanceStatus }));
   const sum = summarize(counted);
+  const unmarked = days.filter((d) => d.status === 'unmarked').length;
+  // Unmarked working days up to today count in the rate. Week offs, holidays,
+  // and future days do not. One present day must not become 100%.
+  const rateDays = sum.working_days_marked + unmarked;
+  const attendance_rate = rateDays
+    ? Math.round((sum.present_days / rateDays) * 1000) / 10
+    : null;
   const late = days.filter((d) => d.status === 'late');
   return {
     month,
@@ -87,7 +94,8 @@ export async function monthCalendar(staff: StaffRow, month: string) {
     holidays,
     summary: {
       ...sum,
-      unmarked: days.filter((d) => d.status === 'unmarked').length,
+      attendance_rate,
+      unmarked,
       late_days: late.length,
       late_minutes_total: late.reduce((a, d) => a + (d.late_minutes || 0), 0),
     },

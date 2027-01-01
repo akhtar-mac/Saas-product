@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { Link } from 'react-router-dom';
 import { useAuthStore } from '@/store/auth-store';
 import { API_BASE_URL } from '@/lib/api-base';
 import {
@@ -8,12 +9,23 @@ import {
   Clock,
   Upload,
   Search,
-  AlertCircle,
+  AlertTriangle,
   RefreshCw,
   CheckCircle2,
   Eye,
   Loader2,
+  ClipboardList,
+  ArrowRight,
+  ListChecks,
+  Hourglass,
+  FileWarning,
+  Receipt,
+  PauseCircle,
+  Sparkles,
+  Pencil,
+  Save,
 } from 'lucide-react';
+import { EmployeeWorkspaceBar } from './employee-workspace-bar';
 
 const API_BASE = API_BASE_URL;
 
@@ -29,31 +41,24 @@ const STATUS_LABELS: Record<number, string> = {
   9: 'On Hold',
 };
 
-const STATUS_COLORS: Record<number, string> = {
-  1: '#dc2626',
-  2: '#2563eb',
-  3: '#d97706',
-  4: '#7c3aed',
-  5: '#16a34a',
-  6: '#0891b2',
-  7: '#6b7280',
-  8: '#ea580c',
-  9: '#b45309',
+const STATUS_BADGE_CLS: Record<number, string> = {
+  1: 'bg-rose-50 text-rose-700 border-rose-200',
+  2: 'bg-sky-50 text-sky-700 border-sky-200',
+  3: 'bg-amber-50 text-amber-800 border-amber-200',
+  4: 'bg-violet-50 text-violet-700 border-violet-200',
+  5: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  6: 'bg-cyan-50 text-cyan-700 border-cyan-200',
+  7: 'bg-slate-100 text-slate-600 border-slate-200',
+  8: 'bg-orange-50 text-orange-700 border-orange-200',
+  9: 'bg-amber-50 text-amber-900 border-amber-300',
 };
 
 function StatusBadge({ status }: { status: number }) {
-  const color = STATUS_COLORS[status] || '#6b7280';
   return (
     <span
-      style={{
-        background: color,
-        color: '#fff',
-        padding: '2px 8px',
-        borderRadius: 20,
-        fontSize: 11,
-        fontWeight: 700,
-        whiteSpace: 'nowrap',
-      }}
+      className={`inline-flex items-center whitespace-nowrap border text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
+        STATUS_BADGE_CLS[status] || 'bg-slate-100 text-slate-700 border-slate-200'
+      }`}
     >
       {STATUS_LABELS[status] || 'Unknown'}
     </span>
@@ -119,101 +124,10 @@ interface Doc {
   cd_to: number;
 }
 
-const td: React.CSSProperties = {
-  padding: '8px 12px',
-  verticalAlign: 'middle',
-  fontSize: 13,
-  color: '#374151',
-};
-const sel: React.CSSProperties = {
-  padding: '7px 10px',
-  border: '1.5px solid #d1d5db',
-  borderRadius: 8,
-  fontSize: 12,
-  color: '#374151',
-  outline: 'none',
-  background: '#fff',
-  cursor: 'pointer',
-};
-const btn1: React.CSSProperties = {
-  background: 'linear-gradient(135deg,#1d4ed8,#1e40af)',
-  color: '#fff',
-  border: 'none',
-  padding: '7px 16px',
-  borderRadius: 8,
-  cursor: 'pointer',
-  fontSize: 12,
-  fontWeight: 700,
-  display: 'flex',
-  alignItems: 'center',
-  gap: 6,
-};
-const btn2: React.CSSProperties = {
-  background: 'linear-gradient(135deg,#6b7280,#4b5563)',
-  color: '#fff',
-  border: 'none',
-  padding: '7px 14px',
-  borderRadius: 8,
-  cursor: 'pointer',
-  fontSize: 12,
-  fontWeight: 700,
-  display: 'flex',
-  alignItems: 'center',
-  gap: 6,
-};
-const abtn: React.CSSProperties = {
-  color: '#fff',
-  border: 'none',
-  padding: '5px 7px',
-  borderRadius: 6,
-  cursor: 'pointer',
-  display: 'flex',
-  alignItems: 'center',
-};
-const ov: React.CSSProperties = {
-  position: 'fixed',
-  inset: 0,
-  background: 'rgba(15,24,40,0.6)',
-  backdropFilter: 'blur(4px)',
-  zIndex: 1000,
-  display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'center',
-  padding: 16,
-};
-const inp: React.CSSProperties = {
-  width: '100%',
-  padding: '8px 10px',
-  border: '1.5px solid #d1d5db',
-  borderRadius: 8,
-  fontSize: 13,
-  color: '#374151',
-  outline: 'none',
-  background: '#fff',
-  boxSizing: 'border-box',
-};
-const roi: React.CSSProperties = {
-  width: '100%',
-  padding: '7px 10px',
-  border: 'none',
-  borderBottom: '1.5px solid #d1d5db',
-  background: '#f9fafb',
-  fontSize: 13,
-  color: '#374151',
-  outline: 'none',
-  boxSizing: 'border-box',
-};
-const lbl: React.CSSProperties = {
-  display: 'block',
-  fontSize: 11,
-  fontWeight: 700,
-  color: '#6b7280',
-  marginBottom: 4,
-};
-
 export default function OpsExecutiveDashboard() {
   const { staffUser, staffToken } = useAuthStore();
   const userId = (staffUser as any)?.id || (staffUser as any)?.userId || 0;
+  const staffName = staffUser?.username || (staffUser as any)?.name || 'Operations Executive';
   const authH = { Authorization: `Bearer ${staffToken}` };
 
   const [tasks, setTasks] = useState<OETask[]>([]);
@@ -263,6 +177,10 @@ export default function OpsExecutiveDashboard() {
   const [tlOpen, setTlOpen] = useState(false);
   const [timeline, setTimeline] = useState<TLEntry[]>([]);
   const [tlLoading, setTlLoading] = useState(false);
+  const [editingTlId, setEditingTlId] = useState<number | null>(null);
+  const [editingTlWork, setEditingTlWork] = useState('');
+  const [editingTlSaving, setEditingTlSaving] = useState(false);
+  const [editingTlError, setEditingTlError] = useState('');
 
   const [sentDocs, setSentDocs] = useState<Doc[]>([]);
   const [rcvDocs, setRcvDocs] = useState<Doc[]>([]);
@@ -280,7 +198,7 @@ export default function OpsExecutiveDashboard() {
         if (ts) p.set('task_status', String(ts));
         if (cat) p.set('category_id', String(cat));
         if (s) p.set('search', s);
-        const r = await fetch(`${API_BASE}/api/crm/ops-employee/tasks?${p}`, { headers: authH });
+        const r = await fetch(`${API_BASE}/v1/crm/ops-employee/tasks?${p}`, { headers: authH });
         const j = await r.json();
         setTasks(j.data || []);
       } catch {
@@ -319,7 +237,7 @@ export default function OpsExecutiveDashboard() {
     fetchTasks();
     fetchStats();
     fetchCats();
-  }, []);
+  }, [fetchTasks, fetchStats, fetchCats]);
 
   const startTimer = () => {
     const now = new Date();
@@ -389,13 +307,13 @@ export default function OpsExecutiveDashboard() {
         service_id: String(task.service_id),
         task_id: String(task.task_id),
       });
-      const r = await fetch(`${API_BASE}/api/crm/ops-employee/client-info?${p}`, {
+      const r = await fetch(`${API_BASE}/v1/crm/ops-employee/client-info?${p}`, {
         headers: authH,
       });
       const j = await r.json();
       if (j.success) {
         setClientInfo(j.data);
-        setWorkStatus(j.data.actual_task_status || 1);
+        setWorkStatus(j.data.actual_task_status || task.actual_task_status || 1);
         if (j.data.start_time && !j.data.end_time) {
           setStartTime(j.data.start_time);
           setStartDisp(j.data.start_time);
@@ -423,7 +341,7 @@ export default function OpsExecutiveDashboard() {
         customer_id: String(task.customer_id),
         service_id: String(task.service_id),
       });
-      const dr = await fetch(`${API_BASE}/api/crm/ops-employee/documents?${dp}`, {
+      const dr = await fetch(`${API_BASE}/v1/crm/ops-employee/documents?${dp}`, {
         headers: authH,
       });
       const dj = await dr.json();
@@ -442,9 +360,11 @@ export default function OpsExecutiveDashboard() {
     setTlOpen(true);
     setTlLoading(true);
     setTimeline([]);
+    setEditingTlId(null);
+    setEditingTlError('');
     try {
       const r = await fetch(
-        `${API_BASE}/api/crm/ops-employee/work-timeline?task_id=${task.task_id}`,
+        `${API_BASE}/v1/crm/ops-employee/work-timeline?task_id=${task.task_id}`,
         { headers: authH }
       );
       const j = await r.json();
@@ -456,13 +376,43 @@ export default function OpsExecutiveDashboard() {
     }
   };
 
+  const saveTimelineEdit = async (tlId: number) => {
+    const trimmed = editingTlWork.trim();
+    if (!trimmed) {
+      setEditingTlError('Comment cannot be empty.');
+      return;
+    }
+    setEditingTlSaving(true);
+    setEditingTlError('');
+    try {
+      const r = await fetch(`${API_BASE}/v1/crm/ops-employee/work-timeline/${tlId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...authH },
+        body: JSON.stringify({ work: trimmed }),
+      });
+      const j = await r.json();
+      if (!r.ok || !j?.success) {
+        setEditingTlError(j?.message || 'Failed to save comment.');
+        return;
+      }
+      setTimeline((prev) =>
+        prev.map((row) => (Number(row.id) === Number(tlId) ? { ...row, work: trimmed } : row))
+      );
+      setEditingTlId(null);
+    } catch {
+      setEditingTlError('Network error while saving comment.');
+    } finally {
+      setEditingTlSaving(false);
+    }
+  };
+
   const submitEffort = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!curTask || !userId) return;
     setSubmitting(true);
     setSubmitMsg('');
     try {
-      const r = await fetch(`${API_BASE}/api/crm/ops-employee/add-work-effort`, {
+      const r = await fetch(`${API_BASE}/v1/crm/ops-employee/add-work-effort`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authH },
         body: JSON.stringify({
@@ -488,7 +438,7 @@ export default function OpsExecutiveDashboard() {
         );
         fetchTasks(filterType, taskStatus, categoryId, search);
         fetchStats();
-        if (workStatus === 6) setTimeout(() => setModalOpen(false), 1200);
+        if (workStatus === 5) setTimeout(() => setModalOpen(false), 900);
       } else {
         setSubmitMsg('Error: ' + (j.message || 'Something went wrong'));
       }
@@ -541,81 +491,715 @@ export default function OpsExecutiveDashboard() {
   };
 
   const applyFilter = (ft: string) => {
-    setFilterType(ft);
+    const next = filterType === ft ? '' : ft;
+    setFilterType(next);
     setTaskStatus(0);
-    fetchTasks(ft, 0, categoryId, search);
+    fetchTasks(next, 0, categoryId, search);
   };
   const applyStatus = (ts: number) => {
-    setTaskStatus(ts);
+    const next = taskStatus === ts ? 0 : ts;
+    setTaskStatus(next);
     setFilterType('');
-    fetchTasks('', ts, categoryId, search);
+    fetchTasks('', next, categoryId, search);
   };
   const applyCat = (cat: number) => {
     setCategoryId(cat);
     fetchTasks(filterType, taskStatus, cat, search);
   };
 
+  const q = search.trim().toLowerCase();
   const displayed = tasks.filter((t) => {
-    if (!search) return true;
-    const s = search.toLowerCase();
-    return (
-      t.customer_name?.toLowerCase().includes(s) ||
-      t.company_name?.toLowerCase().includes(s) ||
-      t.task_name?.toLowerCase().includes(s) ||
-      t.service_name?.toLowerCase().includes(s) ||
-      t.contact?.includes(s)
+    if (!q) return true;
+    return [
+      t.customer_name,
+      t.company_name,
+      t.task_name,
+      t.service_name,
+      t.contact,
+      t.added_by_name,
+      t.assign_by,
+      STATUS_LABELS[t.actual_task_status],
+      String(t.task_id),
+    ].some((v) =>
+      String(v || '')
+        .toLowerCase()
+        .includes(q)
     );
   });
 
+  const completionPct =
+    counts.total > 0 ? Math.min(100, Math.round((counts.completed / counts.total) * 100)) : 0;
+
+  const statusCards = [
+    {
+      label: 'Total Tasks',
+      count: counts.total,
+      statusCode: 0,
+      icon: ClipboardList,
+      tone: 'border-l-[#1E3A8A] text-[#1E3A8A]',
+      iconBg: 'bg-blue-50 text-[#1E3A8A]',
+    },
+    {
+      label: 'Not Started',
+      count: counts.notstarted,
+      statusCode: 1,
+      icon: Sparkles,
+      tone: 'border-l-rose-500 text-rose-600',
+      iconBg: 'bg-rose-50 text-rose-600',
+    },
+    {
+      label: 'Work In Progress',
+      count: counts.wip,
+      statusCode: 2,
+      icon: Hourglass,
+      tone: 'border-l-sky-600 text-sky-700',
+      iconBg: 'bg-sky-50 text-sky-600',
+    },
+    {
+      label: 'Pending From Client',
+      count: counts.pendingfc,
+      statusCode: 3,
+      icon: FileWarning,
+      tone: 'border-l-amber-500 text-amber-700',
+      iconBg: 'bg-amber-50 text-amber-600',
+    },
+    {
+      label: 'Invoiced',
+      count: counts.invoiced,
+      statusCode: 4,
+      icon: Receipt,
+      tone: 'border-l-violet-600 text-violet-700',
+      iconBg: 'bg-violet-50 text-violet-600',
+    },
+    {
+      label: 'Payment Pending',
+      count: counts.feespending,
+      statusCode: 8,
+      icon: PauseCircle,
+      tone: 'border-l-orange-500 text-orange-600',
+      iconBg: 'bg-orange-50 text-orange-600',
+    },
+    {
+      label: 'Completed',
+      count: counts.completed,
+      statusCode: 5,
+      icon: CheckCircle2,
+      tone: 'border-l-emerald-600 text-emerald-700',
+      iconBg: 'bg-emerald-50 text-emerald-600',
+    },
+  ];
+
+  const schedulePills = [
+    { key: 'overdues', label: 'Overdues', count: counts.overdues, dot: 'bg-rose-500' },
+    { key: 'onhold', label: 'On Hold', count: counts.onhold, dot: 'bg-red-600' },
+    { key: 'todays', label: "Today's Tasks", count: counts.todays, dot: 'bg-slate-800' },
+    { key: 'tomorrows', label: "Tomorrow's", count: counts.tomorrows, dot: 'bg-emerald-600' },
+    { key: 'nextweeks', label: 'Next 7 Days', count: counts.next7days, dot: 'bg-orange-500' },
+    { key: 'nexttwoweeks', label: 'Next 15 Days', count: counts.next15days, dot: 'bg-indigo-600' },
+  ];
+
   return (
-    <div
-      style={{
-        fontFamily: 'Inter,system-ui,sans-serif',
-        minHeight: '100vh',
-        background: '#f1f5f9',
-        padding: '24px',
-      }}
-    >
-      <div style={{ maxWidth: 1200, margin: '0 auto' }}>
-        <h1 style={{ margin: '0 0 24px', fontSize: 24, fontWeight: 800, color: '#1e3a5f' }}>
-          Task Status Dashboard
-        </h1>
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-            gap: 16,
-          }}
-        >
-          {[
-            { label: 'Total Tasks', count: counts.total, color: '#1e3a5f' },
-            { label: 'Not Started', count: counts.notstarted, color: '#dc2626' },
-            { label: 'WIP', count: counts.wip, color: '#2563eb' },
-            { label: 'Pending From Client', count: counts.pendingfc, color: '#d97706' },
-            { label: 'Invoiced', count: counts.invoiced, color: '#7c3aed' },
-            { label: 'Payment Pending', count: counts.feespending, color: '#ea580c' },
-            { label: 'Completed', count: counts.completed, color: '#16a34a' },
-          ].map((card) => (
-            <div
-              key={card.label}
-              style={{
-                background: '#fff',
-                borderRadius: 12,
-                padding: '20px',
-                boxShadow: '0 1px 8px rgba(0,0,0,0.08)',
-                borderLeft: `4px solid ${card.color}`,
-              }}
-            >
-              <p style={{ margin: '0 0 8px', fontSize: 13, fontWeight: 600, color: '#6b7280' }}>
-                {card.label}
-              </p>
-              <p style={{ margin: 0, fontSize: 32, fontWeight: 800, color: card.color }}>
-                {card.count}
-              </p>
+    <div className="space-y-5 max-w-7xl mx-auto">
+      {/* Header Banner */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-xl sm:text-2xl font-extrabold text-[#1B365D] tracking-tight">
+                Operations Workstation — {staffName}
+              </h1>
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-50 text-[#1E3A8A] border border-sky-200">
+                Operations Executive
+              </span>
             </div>
-          ))}
+            <p className="text-xs text-slate-500 mt-1">
+              Track assigned client deliverables, deadlines, work logs, and completion milestones in
+              real time.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                fetchTasks(filterType, taskStatus, categoryId, search);
+                fetchStats();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+            <Link
+              to="/crm/internal-tasks"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+            >
+              <ListChecks className="w-3.5 h-3.5 text-amber-600" />
+              Internal Tasks
+            </Link>
+            <Link
+              to="/crm/operation-manage-tasks"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#1E3A8A] text-white text-xs font-semibold hover:bg-[#1B365D] transition-colors shadow-2xs"
+            >
+              Manage All Tasks
+              <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+        </div>
+
+        <EmployeeWorkspaceBar />
+      </div>
+
+      {/* Workload & Schedule Priority Strip */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+        <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-xs p-4 flex flex-col justify-between gap-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              Delivery Completion
+            </span>
+            <span className="text-sm font-extrabold text-[#1E3A8A]">{completionPct}%</span>
+          </div>
+          <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-[#1E3A8A] via-sky-500 to-emerald-500 rounded-full transition-all"
+              style={{ width: `${completionPct}%` }}
+            />
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-slate-500">
+            <span>
+              <strong className="text-slate-800">{counts.completed}</strong> completed of{' '}
+              <strong className="text-slate-800">{counts.total}</strong>
+            </span>
+            {counts.overdues > 0 ? (
+              <span className="inline-flex items-center gap-1 text-rose-600 font-semibold">
+                <AlertTriangle className="w-3 h-3" /> {counts.overdues} overdue
+              </span>
+            ) : (
+              <span className="text-emerald-600 font-semibold">All caught up</span>
+            )}
+          </div>
+        </div>
+
+        <div className="lg:col-span-8 bg-white rounded-2xl border border-slate-200 shadow-xs p-4 flex flex-col justify-center gap-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              Due Window Quick Filters
+            </span>
+            {(filterType || taskStatus !== 0) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilterType('');
+                  setTaskStatus(0);
+                  fetchTasks('', 0, categoryId, search);
+                }}
+                className="text-[11px] font-semibold text-rose-600 hover:underline cursor-pointer"
+              >
+                Clear Filter
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {schedulePills.map((p) => (
+              <button
+                key={p.key}
+                type="button"
+                onClick={() => applyFilter(p.key)}
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold border transition-all cursor-pointer ${
+                  filterType === p.key
+                    ? 'bg-[#1E3A8A] text-white border-[#1E3A8A] shadow-2xs'
+                    : 'bg-[#FAF9F5] text-slate-700 border-[#EAE6DD] hover:border-slate-300'
+                }`}
+              >
+                <span>{p.label}</span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold text-white ${p.dot}`}
+                >
+                  {p.count}
+                </span>
+              </button>
+            ))}
+          </div>
         </div>
       </div>
+
+      {/* 7 Status KPI Cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
+        {statusCards.map((card) => {
+          const Icon = card.icon;
+          const active = taskStatus === card.statusCode && card.statusCode !== 0;
+          return (
+            <button
+              key={card.label}
+              type="button"
+              onClick={() => applyStatus(card.statusCode)}
+              className={`text-left bg-white rounded-2xl p-4 border border-l-4 shadow-2xs hover:shadow-sm transition-all cursor-pointer ${card.tone} ${
+                active ? 'ring-2 ring-[#1E3A8A] border-slate-300' : 'border-slate-200'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-slate-500 leading-tight">
+                  {card.label}
+                </span>
+                <span className={`p-1.5 rounded-lg shrink-0 ${card.iconBg}`}>
+                  <Icon className="w-3.5 h-3.5" />
+                </span>
+              </div>
+              <p className="text-2xl font-extrabold mt-2.5 tabular-nums">{card.count}</p>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Live Assigned Tasks Queue */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        <div className="p-4 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3 bg-slate-50/70">
+          <div>
+            <h2 className="text-sm font-extrabold text-[#1B365D]">
+              My Assigned Tasks Queue ({displayed.length})
+            </h2>
+            <p className="text-[11px] text-slate-500">
+              Click Log Effort to update status/timer or Timeline to inspect client audit history
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={categoryId}
+              onChange={(e) => applyCat(Number(e.target.value))}
+              className="text-xs bg-white border border-slate-200 rounded-xl px-3 py-1.5 text-slate-700 font-medium"
+            >
+              <option value={0}>All Categories</option>
+              {categories.map((c) => (
+                <option key={c.category_id} value={c.category_id}>
+                  {c.category_name}
+                </option>
+              ))}
+            </select>
+
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                placeholder="Search client, company, task..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="text-xs bg-white border border-slate-200 rounded-xl pl-8 pr-3 py-1.5 text-slate-800 w-56 focus:outline-none focus:ring-1 focus:ring-[#1E3A8A]"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto max-h-[460px]">
+          <table className="table-crm w-full text-left text-xs">
+            <thead>
+              <tr>
+                <th>Client & Company</th>
+                <th>Task & Service</th>
+                <th>Assign By</th>
+                <th>Due Date</th>
+                <th>Status</th>
+                <th className="text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                <tr>
+                  <td colSpan={6} className="text-center py-10 text-slate-400">
+                    <Loader2 className="w-5 h-5 animate-spin mx-auto mb-1 text-[#1E3A8A]" />
+                    Loading your live tasks...
+                  </td>
+                </tr>
+              ) : displayed.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="text-center py-10 text-slate-400">
+                    No assigned tasks match the active filter.
+                  </td>
+                </tr>
+              ) : (
+                displayed.slice(0, 25).map((t) => {
+                  const overdue = isOverdue(t.due_date, t.actual_task_status);
+                  return (
+                    <tr key={t.ta_id || t.task_id}>
+                      <td>
+                        <p className="font-bold text-slate-900">{t.customer_name || 'Client'}</p>
+                        <p className="text-[11px] text-slate-500">
+                          {t.company_name || '—'}
+                          {t.contact ? ` · ${t.contact}` : ''}
+                        </p>
+                      </td>
+                      <td>
+                        <p className="font-semibold text-slate-800">{t.task_name}</p>
+                        <p className="text-[11px] text-slate-500">{t.service_name || '—'}</p>
+                      </td>
+                      <td className="text-slate-600">{t.assign_by || t.added_by_name || '—'}</td>
+                      <td className="whitespace-nowrap">
+                        <span
+                          className={`font-semibold ${overdue ? 'text-rose-600' : 'text-slate-700'}`}
+                        >
+                          {fmtDate(t.due_date)}
+                        </span>
+                        {overdue && (
+                          <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-100 text-rose-700">
+                            Overdue
+                          </span>
+                        )}
+                      </td>
+                      <td>
+                        <StatusBadge status={t.actual_task_status} />
+                      </td>
+                      <td className="text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openClientInfo(t)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1E3A8A] text-white text-[11px] font-semibold hover:bg-[#1B365D] cursor-pointer"
+                          >
+                            <Play className="w-3 h-3" /> Effort
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openTimeline(t)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-[11px] font-semibold hover:bg-slate-200 cursor-pointer"
+                          >
+                            <Eye className="w-3 h-3" /> Timeline
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {displayed.length > 25 && (
+          <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+            <span>Showing top 25 of {displayed.length} matching tasks</span>
+            <Link
+              to="/crm/operation-manage-tasks"
+              className="font-bold text-[#1E3A8A] hover:underline"
+            >
+              Open Full Task Board →
+            </Link>
+          </div>
+        )}
+      </div>
+
+      {/* Effort + Docs Modal */}
+      {modalOpen && curTask && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
+          <div className="bg-white rounded-3xl w-full max-w-2xl shadow-2xl border border-[#EAE6DD] overflow-hidden max-h-[90vh] flex flex-col">
+            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-[#FAF9F5]">
+              <div>
+                <h3 className="font-extrabold text-base text-[#1B365D]">{curTask.task_name}</h3>
+                <p className="text-xs text-slate-500">
+                  {curTask.customer_name} · {curTask.company_name || '—'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-200/60"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-6 pt-3 flex gap-2 border-b border-slate-100">
+              {(['details', 'timeline'] as const).map((tabKey) => (
+                <button
+                  key={tabKey}
+                  type="button"
+                  onClick={() => setModalTab(tabKey)}
+                  className={`px-3 py-2 text-xs font-bold border-b-2 transition-colors ${
+                    modalTab === tabKey
+                      ? 'border-[#1E3A8A] text-[#1E3A8A]'
+                      : 'border-transparent text-slate-500'
+                  }`}
+                >
+                  {tabKey === 'details' ? 'Work Effort & Status' : 'Client Docs & Info'}
+                </button>
+              ))}
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-4 text-xs">
+              {modalTab === 'details' ? (
+                <form onSubmit={submitEffort} className="space-y-4">
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 font-mono text-xs">
+                      <span>
+                        <Clock className="w-3.5 h-3.5 inline mr-1 text-[#1E3A8A]" />
+                        <strong>{timerDisp}</strong>
+                      </span>
+                      <span className="text-slate-400">Start: {startDisp}</span>
+                      <span className="text-slate-400">End: {endDisp}</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {!timerRunning ? (
+                        <button
+                          type="button"
+                          onClick={startTimer}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold"
+                        >
+                          <Play className="w-3 h-3" /> Start
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={stopTimer}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 text-white font-semibold"
+                        >
+                          <Square className="w-3 h-3" /> Stop
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-600 mb-1">Task Status</label>
+                    <select
+                      value={workStatus}
+                      onChange={(e) => setWorkStatus(Number(e.target.value))}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+                    >
+                      {Object.entries(STATUS_LABELS).map(([k, v]) => (
+                        <option key={k} value={k}>
+                          {v}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-600 mb-1">Work Remarks</label>
+                    <textarea
+                      rows={3}
+                      required
+                      value={workText}
+                      onChange={(e) => setWorkText(e.target.value)}
+                      placeholder="Enter progress notes, ARN, or filing update..."
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                    />
+                  </div>
+
+                  {submitMsg && (
+                    <p
+                      className={`font-semibold ${
+                        submitMsg.startsWith('Error') ? 'text-rose-600' : 'text-emerald-600'
+                      }`}
+                    >
+                      {submitMsg}
+                    </p>
+                  )}
+
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setModalOpen(false)}
+                      className="px-4 py-2 rounded-xl border border-slate-200 font-semibold text-slate-600"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="px-4 py-2 rounded-xl bg-[#1E3A8A] text-white font-semibold disabled:opacity-60"
+                    >
+                      {submitting ? 'Saving...' : 'Save Work Update'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="space-y-4">
+                  {clientLoading ? (
+                    <p className="text-slate-400">Loading client info...</p>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                      <div>
+                        <span className="text-slate-400">Client:</span>{' '}
+                        <strong>{clientInfo?.customer_name || curTask.customer_name}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Phone:</span>{' '}
+                        <strong>{clientInfo?.contact || curTask.contact || '—'}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Company:</span>{' '}
+                        <strong>{clientInfo?.company_name || curTask.company_name || '—'}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Service:</span>{' '}
+                        <strong>{curTask.service_name || '—'}</strong>
+                      </div>
+                    </div>
+                  )}
+
+                  <form onSubmit={uploadDoc} className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder="Document title"
+                      value={docsName}
+                      onChange={(e) => setDocsName(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl border border-slate-200 flex-1"
+                    />
+                    <input
+                      type="file"
+                      onChange={(e) => setDocFile(e.target.files?.[0] || null)}
+                      className="text-xs"
+                    />
+                    <button
+                      type="submit"
+                      disabled={uploading || !docFile}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#1E3A8A] text-white font-semibold disabled:opacity-50"
+                    >
+                      <Upload className="w-3.5 h-3.5" /> {uploading ? 'Uploading...' : 'Upload'}
+                    </button>
+                  </form>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="p-3 rounded-xl border border-slate-200">
+                      <p className="font-bold text-slate-700 mb-1.5">
+                        Sent to Client ({sentDocs.length})
+                      </p>
+                      {sentDocs.length === 0 ? (
+                        <p className="text-slate-400">None yet</p>
+                      ) : (
+                        sentDocs.map((d) => (
+                          <p key={d.cd_id} className="truncate text-slate-600">
+                            • {d.cd_name}
+                          </p>
+                        ))
+                      )}
+                    </div>
+                    <div className="p-3 rounded-xl border border-slate-200">
+                      <p className="font-bold text-slate-700 mb-1.5">
+                        From Client ({rcvDocs.length})
+                      </p>
+                      {rcvDocs.length === 0 ? (
+                        <p className="text-slate-400">None yet</p>
+                      ) : (
+                        rcvDocs.map((d) => (
+                          <p key={d.cd_id} className="truncate text-slate-600">
+                            • {d.cd_name}
+                          </p>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Timeline Modal */}
+      {tlOpen && curTask && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
+          <div className="bg-white rounded-3xl w-full max-w-xl shadow-2xl border border-[#EAE6DD] overflow-hidden max-h-[85vh] flex flex-col">
+            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-[#FAF9F5]">
+              <div>
+                <h3 className="font-extrabold text-base text-[#1B365D]">
+                  Work Timeline — {curTask.task_name}
+                </h3>
+                <p className="text-xs text-slate-500">{curTask.customer_name}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTlOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-200/60"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-2.5 text-xs">
+              {tlLoading ? (
+                <p className="text-slate-400 py-4 text-center">Loading timeline...</p>
+              ) : timeline.length === 0 ? (
+                <p className="text-slate-400 py-4 text-center">No timeline logs recorded yet.</p>
+              ) : (
+                timeline.map((tl, idx) => {
+                  const isEditing = Number(editingTlId) === Number(tl.id);
+                  return (
+                    <div
+                      key={tl.id || idx}
+                      className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-slate-800">{tl.username || 'Staff'}</span>
+                        <div className="flex items-center gap-2">
+                          <StatusBadge status={tl.status} />
+                          {!isEditing && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingTlId(tl.id);
+                                setEditingTlWork(tl.work || '');
+                                setEditingTlError('');
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 bg-white text-[10px] font-semibold text-slate-600 hover:text-[#1B365D] cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {isEditing ? (
+                        <div className="space-y-2 pt-1">
+                          <textarea
+                            rows={3}
+                            maxLength={500}
+                            value={editingTlWork}
+                            onChange={(e) => setEditingTlWork(e.target.value)}
+                            className="w-full text-xs bg-white border border-slate-300 rounded-xl p-2 text-slate-800 focus:outline-none focus:ring-1 focus:ring-[#1E3A8A]"
+                          />
+                          {editingTlError && (
+                            <p className="text-[11px] font-semibold text-rose-600">
+                              {editingTlError}
+                            </p>
+                          )}
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] text-slate-400 font-mono">
+                              {editingTlWork.length}/500
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditingTlId(null)}
+                                className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-[11px] font-semibold text-slate-600 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={editingTlSaving}
+                                onClick={() => saveTimelineEdit(tl.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1E3A8A] text-white text-[11px] font-semibold disabled:opacity-60 cursor-pointer"
+                              >
+                                <Save className="w-3 h-3" />
+                                {editingTlSaving ? 'Saving...' : 'Save'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="text-slate-700 whitespace-pre-wrap break-words">
+                          {tl.work || 'Status updated'}
+                        </p>
+                      )}
+                      <p className="text-[10px] text-slate-400 font-mono">
+                        {tl.date} {tl.time}
+                      </p>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

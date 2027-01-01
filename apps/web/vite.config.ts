@@ -1,9 +1,32 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import fs from 'node:fs';
 import path from 'path';
 
+// Vite copies public/ with fs.statSync, which follows symlinks and fails on a
+// dangling Hostinger path. Recreate the live application-api link after the copy.
+const APPLICATION_API_LINK_TARGET =
+  '/home/u571670246/domains/etaxwala.in/public_html/application-api';
+
+function preserveApplicationApiLink(): Plugin {
+  let outDir = '';
+  return {
+    name: 'preserve-application-api-link',
+    apply: 'build',
+    enforce: 'post',
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    closeBundle() {
+      const linkPath = path.join(outDir, 'application-api');
+      fs.rmSync(linkPath, { recursive: true, force: true });
+      fs.symlinkSync(APPLICATION_API_LINK_TARGET, linkPath);
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), preserveApplicationApiLink()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),

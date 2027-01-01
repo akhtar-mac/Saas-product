@@ -19,6 +19,7 @@ import {
   Calendar,
   UserCheck,
 } from 'lucide-react';
+import { EmployeeWorkspaceBar } from './employee-workspace-bar';
 
 interface CallSummaryStats {
   total_calls: number;
@@ -120,46 +121,6 @@ export default function SalesAgentDashboard() {
   // Assigned Leads Queue State
   const [assignedLeads, setAssignedLeads] = useState<any[]>([]);
   const [isLoadingAssigned, setIsLoadingAssigned] = useState(false);
-
-  // Dummy Priority Assigned Queue (fallback)
-  const myAssignedLeads = [
-    {
-      id: 541,
-      name: 'Ramesh Patel',
-      phone: '+91 98220 11223',
-      service: 'Private Limited Company Incorporation',
-      source: 'ETaxwala',
-      status: 'Assigned',
-      city: 'Ahmedabad',
-    },
-    {
-      id: 542,
-      name: 'Siddharth Roy',
-      phone: '+91 97112 33445',
-      service: 'FSSAI Food License + GST',
-      source: 'Udyami Kisan',
-      status: 'Follow Up',
-      city: 'Kolkata',
-    },
-    {
-      id: 543,
-      name: 'Kavita Sundaram',
-      phone: '+91 94440 55667',
-      service: 'Trademark Registration & Search',
-      source: 'Sahakar',
-      status: 'Quote Sent',
-      city: 'Chennai',
-    },
-    {
-      id: 544,
-      name: 'Gaurav Jain',
-      phone: '+91 98100 77889',
-      service: 'Income Tax Return (ITR-3)',
-      source: 'ETaxwala',
-      status: 'Assigned',
-      city: 'Delhi',
-    },
-  ];
 
   // Fetch real assigned leads for logged in agent
   const fetchAssignedLeads = async () => {
@@ -299,28 +260,32 @@ export default function SalesAgentDashboard() {
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
       {/* Header Banner */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
-        <div>
-          <div className="flex items-center gap-3">
-            <h1 className="text-2xl font-display font-bold text-brand-navy">
-              Sales Workstation — {staffDisplayName}
-            </h1>
-            <span className="badge badge-gold">User Type 6 (SED)</span>
+      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-3">
+              <h1 className="text-xl sm:text-2xl font-display font-bold text-brand-navy">
+                Sales Workstation — {staffDisplayName}
+              </h1>
+              <span className="badge badge-gold">Sales Executive</span>
+            </div>
+            <p className="text-xs text-slate-500 mt-1">
+              Track daily calls, view call history summary, log outcomes and manage your assigned
+              leads.
+            </p>
           </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Track daily calls, view call history summary, log outcomes and manage your assigned
-            leads.
-          </p>
-        </div>
 
-        <div className="flex gap-2">
-          <button onClick={handleRefresh} className="btn btn-outline btn-multicolor btn-sm">
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingStats ? 'animate-spin' : ''}`} /> Refresh
-          </button>
-          <Link to="/crm/quotations" className="btn btn-gold btn-sm">
-            <FileSpreadsheet className="w-3.5 h-3.5" /> + New Quote
-          </Link>
+          <div className="flex gap-2">
+            <button onClick={handleRefresh} className="btn btn-outline btn-multicolor btn-sm">
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingStats ? 'animate-spin' : ''}`} />{' '}
+              Refresh
+            </button>
+            <Link to="/crm/quotations" className="btn btn-gold btn-sm">
+              <FileSpreadsheet className="w-3.5 h-3.5" /> + New Quote
+            </Link>
+          </div>
         </div>
+        <EmployeeWorkspaceBar />
       </div>
 
       {/* 1️⃣ OVERALL STATS CARDS (6 Cards Gradient Theme matching old CRM) */}
@@ -472,7 +437,32 @@ export default function SalesAgentDashboard() {
           <div className="flex items-center gap-2">
             <button
               onClick={() => {
-                alert('Exporting call history to CSV...');
+                if (callHistory.length === 0) return;
+                const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+                const header = [
+                  'Lead Name',
+                  'Contact',
+                  'Source',
+                  'Call Type',
+                  'Duration (s)',
+                  'Called At',
+                ];
+                const rows = callHistory.map((r) => [
+                  r.lead_name,
+                  r.lead_contact,
+                  r.lead_source_label || r.lead_source || '',
+                  CALL_TYPE_LABELS[r.call_type] || r.call_type,
+                  r.duration_seconds,
+                  r.called_at,
+                ]);
+                const csv = [header, ...rows].map((row) => row.map(esc).join(',')).join('\n');
+                const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `call-history-${fromDate || 'recent'}.csv`;
+                a.click();
+                URL.revokeObjectURL(url);
               }}
               className="btn btn-primary btn-sm"
             >
@@ -700,7 +690,14 @@ export default function SalesAgentDashboard() {
               </tr>
             </thead>
             <tbody>
-              {(assignedLeads.length > 0 ? assignedLeads : myAssignedLeads).map((lead) => (
+              {assignedLeads.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="text-center text-xs text-slate-400 py-8">
+                    {isLoadingAssigned ? 'Loading…' : 'No leads assigned to you yet.'}
+                  </td>
+                </tr>
+              )}
+              {assignedLeads.map((lead) => (
                 <tr key={lead.id}>
                   <td>
                     <p className="font-bold text-slate-800 text-xs">{lead.name}</p>

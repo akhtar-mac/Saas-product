@@ -71,7 +71,7 @@ export default function SubBrandsDashboard() {
               : 'text-slate-600 hover:bg-slate-50'
           }`}
         >
-          🌾 Udyami Kisan (FPC &amp; Agriculture) • {udyomiLeads.length || 15} Leads
+          🌾 Udyami Kisan (FPC &amp; Agriculture) • {udyomiLeads.length} Leads
         </button>
         <button
           onClick={() => setSelectedBrand('sahakar')}
@@ -81,7 +81,7 @@ export default function SubBrandsDashboard() {
               : 'text-slate-600 hover:bg-slate-50'
           }`}
         >
-          🏛️ Sahakar Samriddhi (PACS &amp; Co-ops) • {sahakarLeads.length || 39} Leads
+          🏛️ Sahakar Samriddhi (PACS &amp; Co-ops) • {sahakarLeads.length} Leads
         </button>
       </div>
 
@@ -89,9 +89,9 @@ export default function SubBrandsDashboard() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {[
           {
-            title: selectedBrand === 'udyomi' ? 'FPCs Registered' : 'Co-op Societies Managed',
-            value: selectedBrand === 'udyomi' ? '840+ FPCs' : '320+ Societies',
-            sub: 'Across Maharashtra & India',
+            title: 'Brand Pipeline Leads',
+            value: `${activeList.length}`,
+            sub: 'Latest vertical inquiries',
             icon: selectedBrand === 'udyomi' ? Sprout : Building,
             color: selectedBrand === 'udyomi' ? '#059669' : '#D97706',
             bg: selectedBrand === 'udyomi' ? 'rgba(5,150,105,0.08)' : 'rgba(217,119,6,0.08)',
@@ -102,23 +102,25 @@ export default function SubBrandsDashboard() {
               selectedBrand === 'udyomi'
                 ? `${udyomiLeads.length} Registered`
                 : `${sahakarLeads.length} Registered`,
-            sub: 'Direct PostgreSQL sync',
+            sub: 'Direct database sync',
             icon: Users,
             color: '#003A66',
             bg: 'rgba(0,58,102,0.08)',
           },
           {
-            title: 'Monthly Vertical Revenue',
-            value: selectedBrand === 'udyomi' ? '₹8,90,000' : '₹4,75,000',
-            sub: '+14% MoM growth',
+            title: 'Quoted Pipeline Value',
+            value: `₹${activeList
+              .reduce((s, l) => s + (Number(l.quoted_price) || 0), 0)
+              .toLocaleString('en-IN')}`,
+            sub: 'Sum of quoted prices',
             icon: TrendingUp,
             color: '#7C3AED',
             bg: 'rgba(124,58,237,0.08)',
           },
           {
-            title: 'Director Training Batches',
-            value: '48 Batches',
-            sub: 'FPC/PACS Governance',
+            title: 'Combined Vertical Leads',
+            value: `${udyomiLeads.length + sahakarLeads.length}`,
+            sub: 'Udyami + Sahakar total',
             icon: FileCheck,
             color: '#0891B2',
             bg: 'rgba(8,145,178,0.08)',

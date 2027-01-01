@@ -118,18 +118,23 @@ export const STATUS_CODE: Record<AttendanceStatus, string> = {
 export const LEAVE_TYPES = [
   { key: 'CL', label: 'Casual Leave' },
   { key: 'SL', label: 'Sick Leave' },
-  { key: 'EL', label: 'Earned Leave' },
+  { key: 'EL', label: 'Earned / Privilege Leave' },
+  { key: 'COMP_OFF', label: 'Compensatory Off' },
+  { key: 'BL', label: 'Bereavement Leave' },
+  { key: 'ML', label: 'Maternity Leave' },
+  { key: 'PL', label: 'Paternity Leave' },
+  { key: 'RH', label: 'Restricted Holiday' },
   { key: 'LWP', label: 'Leave Without Pay' },
-  { key: 'COMP_OFF', label: 'Comp Off' },
   { key: 'OTHER', label: 'Other' },
 ] as const;
 export const LEAVE_TYPE_KEYS = LEAVE_TYPES.map((l) => l.key) as string[];
 
-/*
- * No leave quotas: the company has no fixed yearly limits, so the app only shows
- * days used per leave type. Nothing is enforced. (If quotas are wanted later, add
- * a quota map here and compare in hrms-service.leaveUsedByType.)
+/**
+ * Leave without pay is never limited. Paid types use hr_leave_quotas
+ * (MIGRATION-HRMS-ATTENDANCE.sql). Until that table exists, nothing is enforced
+ * and My Profile keeps showing days used only.
  */
+export const UNLIMITED_LEAVE_TYPES = new Set(['LWP']);
 
 /**
  * When HR saves a mark: a 'present' with a late check-in becomes 'late';
@@ -321,6 +326,15 @@ const optDate = z
   .optional()
   .refine((v) => !v || isISODate(v), 'Date must be YYYY-MM-DD');
 
+/** True when both dates are set and the exit date is before the joining date. */
+export function exitDateBeforeJoining(
+  joining: string | null | undefined,
+  exit: string | null | undefined
+): boolean {
+  if (!joining || !exit) return false;
+  return exit < joining;
+}
+
 /** Fields a staff member may change on their own profile. */
 export const selfProfileSchema = z.object({
   dob: optDate,
@@ -374,6 +388,7 @@ export const hrProfileSchema = selfProfileSchema.extend({
     .union([z.enum(['full_time', 'part_time', 'intern', 'contract', 'partner']), z.null()])
     .optional(),
   joining_date: optDate,
+  exit_date: optDate,
   shift_start: z
     .union([z.string(), z.null()])
     .optional()

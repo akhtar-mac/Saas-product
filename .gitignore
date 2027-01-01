@@ -47,6 +47,7 @@ Thumbs.db
 apps/api/uploads/
 # Deploy artifacts
 hostinger-api/
+release/
 *.zip
 nul
 staff-users-import.sql

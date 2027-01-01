@@ -63,6 +63,57 @@ function num(v: any): number {
   return typeof v === 'bigint' ? Number(v) : Number(v);
 }
 
+/**
+ * staff_users.permissions — written by Manage Employees → Edit Employee.
+ *
+ * New-format saves contain only current permission keys (or '*') and are
+ * treated as the user's FULL custom set (replaces role defaults). Legacy
+ * saves from the old CRM contain keys like 'tasks:view' / 'it:leads' — those
+ * are translated through LEGACY_ALIASES and merged as extra grants so existing
+ * accounts keep their role defaults untouched.
+ */
+function parseStoredPermissions(raw: any): {
+  authoritative: string[] | null;
+  grants: string[];
+} {
+  let list: any = raw;
+  if (typeof raw === 'string') {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      return { authoritative: null, grants: [] };
+    }
+  }
+  if (!Array.isArray(list)) return { authoritative: null, grants: [] };
+  const keys = list.filter((k): k is string => typeof k === 'string');
+  if (!keys.length) return { authoritative: null, grants: [] };
+
+  if (keys.includes('*')) {
+    // '*' = everything except super-admin-only keys (SA itself early-returns anyway)
+    return {
+      authoritative: PERMISSIONS.filter((p) => !p.superAdminOnly).map((p) => p.key),
+      grants: [],
+    };
+  }
+
+  const grants = new Set<string>();
+  let allValid = true;
+  for (const k of keys) {
+    if (PERMISSION_KEYS.has(k)) {
+      grants.add(k);
+      continue;
+    }
+    allValid = false;
+    for (const a of LEGACY_ALIASES[k] || []) {
+      // Legacy keys never implied manager-level "view all" scope — those come
+      // only from role defaults or an explicit new-format save.
+      if (PERMISSION_KEYS.has(a) && !PERMISSION_BY_KEY.get(a)?.manager) grants.add(a);
+    }
+  }
+  if (allValid) return { authoritative: [...grants], grants: [] };
+  return { authoritative: null, grants: [...grants] };
+}
+
 /** Work out which table a JWT principal came from (old tokens carry no user_source). */
 export async function resolveSource(user: {
   user_id: number;
@@ -114,12 +165,22 @@ async function loadOverrides(source: UserSource, id: number) {
   return out;
 }
 
-export function computeEffective(roleIds: number[], grants: string[], revokes: string[]) {
+export function computeEffective(
+  roleIds: number[],
+  grants: string[],
+  revokes: string[],
+  storedPermissions?: string[] | null
+) {
   const isSuperAdmin = roleIds.includes(1);
   const defaults = new Set<string>();
-  for (const r of roleIds) expandRoleDefaults(r).forEach((k) => defaults.add(k));
   if (isSuperAdmin) {
     return { defaults: [...defaults], effective: PERMISSIONS.map((p) => p.key) };
+  }
+  // A custom permission set saved via Manage Employees replaces role defaults.
+  if (storedPermissions && storedPermissions.length) {
+    storedPermissions.forEach((k) => defaults.add(k));
+  } else {
+    for (const r of roleIds) expandRoleDefaults(r).forEach((k) => defaults.add(k));
   }
   const isAdmin = roleIds.includes(2);
   const eff = new Set<string>(defaults);
@@ -145,6 +206,7 @@ export async function getAccessProfile(
   let name = '';
   let email = '';
   let active = true;
+  let storedPermissionsRaw: any = null;
   if (source === 'users') {
     const rows: any[] = await prisma.$queryRawUnsafe(
       `SELECT id, username, email, user_type, status FROM users WHERE id = ? LIMIT 1`,
@@ -156,9 +218,28 @@ export async function getAccessProfile(
     email = u.email;
     active = num(u.status) === 1;
     roleIds = [USER_TYPE_TO_ROLE[num(u.user_type)] ?? 16];
+    // Custom permissions saved via Manage Employees live on the staff_users
+    // row matched by email — honour them for users-table logins too.
+    // A later Users & Access role change is stored in rbac_user_access and is
+    // applied below as roleOverride, so it still wins over this staff role.
+    if (email) {
+      const sp = (await prisma
+        .$queryRawUnsafe(
+          `SELECT permissions, role_id FROM staff_users WHERE LOWER(email) = LOWER(?) LIMIT 1`,
+          String(email)
+        )
+        .catch(() => [] as any[])) as any[];
+      storedPermissionsRaw = sp[0]?.permissions ?? null;
+      const staffRoleId = num(sp[0]?.role_id);
+      const staffRole = ROLE_BY_ID.get(staffRoleId);
+      // Website Manager and other new-app roles have no users.user_type value.
+      if (staffRole && staffRole.legacyUserType === null) {
+        roleIds = [staffRoleId];
+      }
+    }
   } else {
     const rows: any[] = await prisma.$queryRawUnsafe(
-      `SELECT id, name, email, role_id, roles, is_active FROM staff_users WHERE id = ? LIMIT 1`,
+      `SELECT id, name, email, role_id, roles, is_active, permissions FROM staff_users WHERE id = ? LIMIT 1`,
       id
     );
     if (!rows[0]) return null;
@@ -166,6 +247,7 @@ export async function getAccessProfile(
     name = s.name;
     email = s.email;
     active = Boolean(num(s.is_active));
+    storedPermissionsRaw = s.permissions ?? null;
     const extra: any[] = await prisma
       .$queryRawUnsafe<any[]>(`SELECT role_id FROM staff_user_roles WHERE user_id = ?`, id)
       .catch(() => [] as any[]);
@@ -181,7 +263,14 @@ export async function getAccessProfile(
   roleIds = [...new Set(roleIds.filter((r) => ROLE_BY_ID.has(r)))];
   if (!roleIds.length) roleIds = [16];
   const primaryRoleId = roleIds.includes(1) ? 1 : roleIds[0];
-  const { defaults, effective } = computeEffective(roleIds, ov.grants, ov.revokes);
+  const stored = parseStoredPermissions(storedPermissionsRaw);
+  const allGrants = [...ov.grants, ...stored.grants];
+  const { defaults, effective } = computeEffective(
+    roleIds,
+    allGrants,
+    ov.revokes,
+    stored.authoritative
+  );
   const role = ROLE_BY_ID.get(primaryRoleId)!;
 
   const p: AccessProfile = {
@@ -195,7 +284,7 @@ export async function getAccessProfile(
     roleKey: role.key,
     roleName: role.name,
     defaults,
-    grants: ov.grants,
+    grants: allGrants,
     revokes: ov.revokes,
     effective,
     isSuperAdmin: roleIds.includes(1),

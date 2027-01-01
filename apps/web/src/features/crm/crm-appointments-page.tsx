@@ -108,11 +108,19 @@ export default function CrmAppointmentsPage() {
   const [selectedAppointment, setSelectedAppointment] = useState<Appointment | null>(null);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
+  const q = search.trim().toLowerCase();
   const filtered = appointments.filter((a) => {
     const matchesSearch =
-      a.name.toLowerCase().includes(search.toLowerCase()) ||
-      a.mobile.includes(search) ||
-      a.city.toLowerCase().includes(search.toLowerCase());
+      !q ||
+      (a.name || '').toLowerCase().includes(q) ||
+      (a.mobile || '').toLowerCase().includes(q) ||
+      (a.city || '').toLowerCase().includes(q) ||
+      (a.email || '').toLowerCase().includes(q) ||
+      (a.message || '').toLowerCase().includes(q) ||
+      (a.addedBy || '').toLowerCase().includes(q) ||
+      (a.mode || '').toLowerCase().includes(q) ||
+      (a.status || '').toLowerCase().includes(q) ||
+      (a.date || '').toLowerCase().includes(q);
     const matchesStatus = statusFilter === 'all' || a.status === statusFilter;
     const matchesMode = modeFilter === 'all' || a.mode === modeFilter;
     return matchesSearch && matchesStatus && matchesMode;
