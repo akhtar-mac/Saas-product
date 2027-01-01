@@ -974,12 +974,6 @@ function CrmLayoutContent() {
                     icon: Clock3,
                     show: can('hr:employees_manage'),
                   },
-                  {
-                    to: '/crm/hr/documents',
-                    label: 'Documents',
-                    icon: FileBadge,
-                    show: can('hr:employees_manage'),
-                  },
                 ]
                   .filter((l) => l.show)
                   .map((l) => {

@@ -48,14 +48,14 @@ const INITIAL_LEADS: Lead[] = [
     leadScore: '85%',
     leadSource: 'ETaxwala',
     fDate: '2026-07-01',
-    assignTo: 'Krushna Shinde',
+    assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
     status: 'New',
     note: 'Interested in Multistate Cooperative Society setup for sugar factory area.',
     remarks: [
-      { staff: 'Krushna Shinde', note: 'DONE', date: '20/7/2026, 6:52:13 pm', source: 'etaxwala' },
+      { staff: 'Demo Agent', note: 'DONE', date: '20/7/2026, 6:52:13 pm', source: 'etaxwala' },
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'CALL NOT REC...',
         date: '11/7/2026, 5:31:32 pm',
         source: 'etaxwala',
@@ -76,12 +76,12 @@ const INITIAL_LEADS: Lead[] = [
     leadScore: '70%',
     leadSource: 'ETaxwala',
     fDate: '2026-07-04',
-    assignTo: 'Krushna Shinde',
+    assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
     status: 'New',
     remarks: [
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'CALL NOT REC...',
         date: '9/7/2026, 4:11:34 pm',
         source: 'etaxwala',
@@ -102,12 +102,12 @@ const INITIAL_LEADS: Lead[] = [
     leadScore: '92%',
     leadSource: 'ETaxwala',
     fDate: '2026-07-20',
-    assignTo: 'Krushna Shinde',
+    assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
     status: 'New',
     remarks: [
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'HE SAID COME TO OFFICE',
         date: '7/7/2026, 2:43:01 pm',
         source: 'etaxwala',
@@ -128,12 +128,12 @@ const INITIAL_LEADS: Lead[] = [
     leadScore: '60%',
     leadSource: 'ETaxwala',
     fDate: '2026-08-01',
-    assignTo: 'Krushna Shinde',
+    assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
     status: 'New',
     remarks: [
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'ASK FOR STATEMENTS...',
         date: '17/6/2026, 7:20:02 pm',
         source: 'etaxwala',
@@ -172,7 +172,7 @@ const INITIAL_LEADS: Lead[] = [
     leadScore: '75%',
     leadSource: 'ETaxwala',
     fDate: '2026-07-20',
-    assignTo: 'Krushna Shinde',
+    assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
     status: 'New',
   },
@@ -239,61 +239,61 @@ const INITIAL_LEADS: Lead[] = [
     state: 'Maharashtra',
     city: 'NA',
     service: 'Producer Company Audit and Compliances',
-    addedBy: 'Krushna Shinde',
+    addedBy: 'Demo Agent',
     isAssign: true,
     leadScore: '88%',
     leadSource: 'ETaxwala',
     fDate: '2026-07-20',
-    assignTo: 'Krushna Shinde',
+    assignTo: 'Demo Agent',
     assignDate: '2026-09-04 10:02:17',
     status: 'New',
     note: 'Required FPC annual compliances and auditor appointment documentation.',
     remarks: [
-      { staff: 'Krushna Shinde', note: 'DONE', date: '20/7/2026, 6:52:13 pm', source: 'etaxwala' },
+      { staff: 'Demo Agent', note: 'DONE', date: '20/7/2026, 6:52:13 pm', source: 'etaxwala' },
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'CALL NOT REC...',
         date: '11/7/2026, 5:31:32 pm',
         source: 'etaxwala',
       },
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'CALL NOT REC...',
         date: '9/7/2026, 4:11:34 pm',
         source: 'etaxwala',
       },
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'HE SAID COME TO OFFICE',
         date: '7/7/2026, 2:43:01 pm',
         source: 'etaxwala',
       },
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'ASK FOR STATEMENTS...',
         date: '17/6/2026, 7:20:02 pm',
         source: 'etaxwala',
       },
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'Follow-up: CALL BACK',
         date: '18/7/2026, 6:28:22 pm',
         source: 'etaxwala',
       },
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'Follow-up: CALL BACK',
         date: '14/7/2026, 5:23:01 pm',
         source: 'etaxwala',
       },
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'Follow-up: CALL BACK',
         date: '13/7/2026, 6:20:13 pm',
         source: 'etaxwala',
       },
       {
-        staff: 'Krushna Shinde',
+        staff: 'Demo Agent',
         note: 'Follow-up: CALL BACK',
         date: '11/7/2026, 5:31:41 pm',
         source: 'etaxwala',
@@ -446,7 +446,7 @@ export default function CrmLeadsPage() {
     (isSalesEmployee ? 'Sales Employee' : 'Sales Manager');
   const activeUserId = staffUser?.id || 1;
 
-  const [leads, setLeads] = useState<Lead[]>(INITIAL_LEADS);
+  const [leads, setLeads] = useState<Lead[]>([]);
   const [activeStatusKpi, setActiveStatusKpi] = useState<number | 'all' | null>(null);
   const [activeFollowup, setActiveFollowup] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
@@ -1738,7 +1738,7 @@ export default function CrmLeadsPage() {
             Leads Details View
           </button>
           <button
-            onClick={() => navigate('/crm/sales-manage-customer-inquiry')}
+            onClick={() => navigate('/crm/appointments')}
             className="px-3.5 py-1.5 text-xs font-bold rounded-lg transition-colors btn-multicolor"
           >
             Customer Inquiries
@@ -1916,7 +1916,7 @@ export default function CrmLeadsPage() {
                 className="bg-transparent text-slate-700 font-semibold text-xs py-2 px-3 pr-7 focus:outline-none cursor-pointer appearance-none relative z-2"
               >
                 <option value="ALL">All Sources / Sub-brands</option>
-                <option value="etaxwala">ETaxwala Leads</option>
+                <option value="etaxwala">Main leads</option>
                 <option value="udyamikisan">Udyami Kisan Leads</option>
                 <option value="sahakar">Sahakar Samriddhi Leads</option>
               </select>
@@ -3173,7 +3173,8 @@ export default function CrmLeadsPage() {
                 >
                   <span>
                     ₹{' '}
-                    {remarksModalLead.quotedPrice
+                    {remarksModalLead.quotedPrice &&
+                    !Number.isNaN(Number(remarksModalLead.quotedPrice))
                       ? Number(remarksModalLead.quotedPrice).toLocaleString('en-IN')
                       : '--'}
                   </span>
@@ -3501,7 +3502,7 @@ export default function CrmLeadsPage() {
                   }}
                   className="w-full text-xs bg-[#FAF9F5] border border-[#EAE6DD] rounded-xl px-3 py-2 text-slate-800 font-semibold focus:bg-white focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all"
                 >
-                  <option value="etaxwala">ETaxwala Leads</option>
+                  <option value="etaxwala">Main leads</option>
                   <option value="udyamikisan">Udyami Kisan Leads</option>
                   <option value="sahakar">Sahakar Samriddhi Leads</option>
                 </select>

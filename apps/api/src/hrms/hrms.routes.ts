@@ -73,6 +73,7 @@ import {
 } from './hrms-suite.js';
 import { redactLastLogin } from '../rbac/last-login-policy.js';
 import { saveStaffPhoto, staffPhotoUpload } from './staff-photos.js';
+import { readAttendancePolicy, saveAttendancePolicy } from './attendance-settings.js';
 import { afterLeaveReviewed } from './ess.routes.js';
 
 const router = Router();
@@ -912,6 +913,69 @@ router.get(
   })
 );
 
+router.get(
+  '/attendance/board',
+  h(async (req, res) => {
+    await need(req, ...VIEW);
+    const date = isISODate(req.query.date) ? (req.query.date as string) : todayIST();
+    const board = await todayBoard(date);
+    const search = String(req.query.search || '')
+      .trim()
+      .toLowerCase();
+    const rows = (board.rows || [])
+      .map((row: any) => ({
+        source: row.source || row.user_source,
+        id: row.id || row.user_id,
+        name: row.name,
+        employee_code: row.employee_code ?? null,
+        department: row.department ?? null,
+        shift: row.shift_start ? `${row.shift_start}–${row.shift_end || ''}` : null,
+        state: row.check_out ? 'checked_out' : row.check_in ? 'present' : 'not_checked_in',
+        check_in: row.check_in ?? null,
+        check_out: row.check_out ?? null,
+        late_minutes: row.late_minutes ?? null,
+        early_minutes: row.early_leave_minutes ?? null,
+        lat: row.latitude ?? row.lat ?? null,
+        lng: row.longitude ?? row.lng ?? null,
+        address: row.address ?? null,
+        address_fallback: false,
+        inside_geofence:
+          row.geofence_status === 'inside'
+            ? true
+            : row.geofence_status === 'outside'
+              ? false
+              : null,
+        distance_m: row.distance_meters ?? null,
+      }))
+      .filter(
+        (row: any) =>
+          !search ||
+          String(row.name || '')
+            .toLowerCase()
+            .includes(search)
+      );
+    const branches = await listBranches();
+    res.json({
+      success: true,
+      data: {
+        date,
+        rows,
+        tables_ready: true,
+        offices: branches.map((b) => ({
+          id: b.id,
+          name: b.name,
+          address: b.address,
+          lat: b.latitude,
+          lng: b.longitude,
+          radius_m: b.radius_meters,
+          is_active: b.is_active,
+        })),
+        policy: { ...(await readAttendancePolicy()), enforce_geofence: false, ready: true },
+      },
+    });
+  })
+);
+
 // ─── Shifts ──────────────────────────────────────────────────────────────────
 router.get(
   '/shifts',
@@ -1025,6 +1089,103 @@ router.get(
   h(async (req, res) => {
     await need(req, 'hr:employees_manage', 'hr:attendance_view');
     res.json({ success: true, data: await listBranches() });
+  })
+);
+
+router.get(
+  '/offices',
+  h(async (req, res) => {
+    await need(req, 'hr:employees_manage', 'hr:attendance_view');
+    const branches = await listBranches();
+    res.json({
+      success: true,
+      data: branches.map((b) => ({
+        id: b.id,
+        name: b.name,
+        address: b.address,
+        lat: b.latitude,
+        lng: b.longitude,
+        radius_m: b.radius_meters,
+        is_active: b.is_active,
+      })),
+    });
+  })
+);
+
+router.post(
+  '/offices',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:employees_manage');
+    const row = await saveBranch({
+      name: String(req.body?.name || '').trim(),
+      address: req.body?.address || null,
+      latitude: req.body?.lat == null || req.body?.lat === '' ? null : Number(req.body.lat),
+      longitude: req.body?.lng == null || req.body?.lng === '' ? null : Number(req.body.lng),
+      radius_meters: Number(req.body?.radius_m) || 150,
+      geofence_mode: 'flag',
+    });
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'branch.create',
+      resource: 'hr_branches',
+      resourceId: row.id,
+      summary: `Added office ${row.name}`,
+      newState: row,
+    });
+    res.status(201).json({ success: true, data: row });
+  })
+);
+
+router.put(
+  '/staff-branch',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:employees_manage');
+    const source = req.body?.user_source;
+    const id = Number(req.body?.user_id);
+    const branchId =
+      req.body?.branch_id == null || req.body?.branch_id === '' ? null : Number(req.body.branch_id);
+    if (!isSource(source) || !id) throw new HttpError(400, 'Pick a person.');
+    await assignBranch({ source, id }, branchId);
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'branch.assign',
+      resource: 'hr_branch_assignments',
+      resourceId: `${source}:${id}`,
+      summary: branchId ? `Assigned staff to branch #${branchId}` : 'Cleared branch assignment',
+    });
+    res.json({ success: true });
+  })
+);
+
+router.get(
+  '/attendance/settings',
+  h(async (req, res) => {
+    await need(req, 'hr:employees_manage', 'hr:attendance_view');
+    res.json({ success: true, data: await readAttendancePolicy() });
+  })
+);
+
+router.put(
+  '/attendance/settings',
+  h(async (req, res) => {
+    const me = await need(req, 'hr:employees_manage');
+    const data = await saveAttendancePolicy({
+      require_location:
+        req.body?.require_location === undefined ? undefined : Boolean(req.body.require_location),
+      allow_office_network:
+        req.body?.allow_office_network === undefined
+          ? undefined
+          : Boolean(req.body.allow_office_network),
+    });
+    audit(req, res, me, {
+      module: 'HR',
+      action: 'attendance.settings',
+      resource: 'hr_attendance_settings',
+      resourceId: 1,
+      summary: `Attendance location required=${data.require_location}, office network=${data.allow_office_network}`,
+      newState: data,
+    });
+    res.json({ success: true, data });
   })
 );
 

@@ -640,18 +640,24 @@ export const branchSchema = z
     longitude: z.union([z.coerce.number().min(-180).max(180), z.null()]).optional(),
     radius_meters: z.coerce.number().int().min(20).max(10000).default(150),
     geofence_mode: z.enum(['off', 'flag', 'block']).default('flag'),
+    office_networks: z.union([z.string().trim().max(500), z.null()]).optional(),
   })
   .refine((v) => (v.latitude == null) === (v.longitude == null), {
     message: 'Latitude and longitude must be set together.',
     path: ['longitude'],
   });
 
-export const punchSchema = z.object({
-  action: z.enum(['in', 'out']),
-  latitude: z.coerce.number().min(-90).max(90),
-  longitude: z.coerce.number().min(-180).max(180),
-  accuracy: z.coerce.number().min(0).max(50000).optional(),
-});
+export const punchSchema = z
+  .object({
+    action: z.enum(['in', 'out']),
+    latitude: z.coerce.number().min(-90).max(90).optional(),
+    longitude: z.coerce.number().min(-180).max(180).optional(),
+    accuracy: z.coerce.number().min(0).max(50000).optional(),
+  })
+  .refine((v) => (v.latitude == null) === (v.longitude == null), {
+    message: 'Latitude and longitude must be set together.',
+    path: ['longitude'],
+  });
 
 export const documentSchema = z
   .object({

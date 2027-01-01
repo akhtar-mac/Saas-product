@@ -191,11 +191,7 @@ export default function CareersPage() {
 
   return (
     <>
-      <SEO
-        title="Careers at ETaxwala — Join India's Leading Tax & Compliance Team"
-        description="Build your career at ETaxwala. 200+ team members, 120+ legal hubs. Hiring Chartered Accountants, Sales, Software Engineers, and Operations managers."
-        url="/careers"
-      />
+      <SEO title="Careers" description="Open roles at this workspace." url="/careers" />
 
       {/* Hero */}
       <section className="relative overflow-hidden bg-[#FFFDF9] py-20 border-b border-[#EAE6DD]">
@@ -232,9 +228,7 @@ export default function CareersPage() {
             <span className="text-xs font-bold uppercase tracking-widest text-[#7C3AED]">
               Culture &amp; Benefits
             </span>
-            <h2 className="text-2xl font-extrabold text-slate-900 mt-1">
-              Why Build Your Career at ETaxwala?
-            </h2>
+            <h2 className="text-2xl font-extrabold text-slate-900 mt-1">Why join this team?</h2>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
             {whyJoin.map((item) => {
@@ -490,8 +484,8 @@ export default function CareersPage() {
 
                   {status === 'error' && (
                     <p className="text-center text-xs text-rose-500">
-                      Failed to submit application. Please email your CV directly to
-                      support@etaxwala.com
+                      Failed to submit application. Please email your CV directly to the support
+                      email in Workspace settings
                     </p>
                   )}
                 </form>

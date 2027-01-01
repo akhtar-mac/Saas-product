@@ -4,13 +4,14 @@ This build is a single-tenant CRM. Give each client their own VPS and MySQL data
 
 ## 1. Database
 
-Create an empty MySQL database, then apply the SQL that matches your dump:
+Create an empty MySQL 8 or MariaDB database, copy the env files, then from the repository root:
 
-1. Import the CRM schema if you are cloning an existing structure.
-2. Apply `MIGRATION-RBAC-LOGS-RECYCLE.sql` and `MIGRATION-HRMS-PROFILE.sql` if those tables are not already there.
-3. Apply `apps/api/prisma/migrations/20261127120000_white_label_autoincrement_careers/migration.sql`.
+```bash
+pnpm install
+pnpm db:setup
+```
 
-That last file adds tenant settings, careers tables, and turns manual `MAX(id)+1` primary keys into `AUTO_INCREMENT`.
+That one command pushes the Prisma schema, applies the add-only SQL (including MySQL 8-safe column adds), and writes the synthetic demo rows. Set `SKIP_SEED=1` if you only want the empty schema.
 
 ## 2. Environment
 
@@ -27,13 +28,16 @@ pnpm --filter @etaxwala/api db:seed:synthetic
 
 Every seeded person uses the password `Demo@12345`.
 
-| Role               | Email                         |
-| ------------------ | ----------------------------- |
-| Admin              | admin@demo.crm.local          |
-| Operations manager | ops.manager@demo.crm.local    |
-| Sales executive    | sales.agent@demo.crm.local    |
-| People lead        | hr.lead@demo.crm.local        |
-| Marketing lead     | marketing.lead@demo.crm.local |
+| Role                | Email                           |
+| ------------------- | ------------------------------- |
+| Admin               | admin@demo.crm.local            |
+| Operations manager  | ops.manager@demo.crm.local      |
+| Sales executive     | sales.agent@demo.crm.local      |
+| People lead         | hr.lead@demo.crm.local          |
+| Marketing lead      | marketing.lead@demo.crm.local   |
+| Accounts officer    | accounts.officer@demo.crm.local |
+| Website manager     | website.manager@demo.crm.local  |
+| Operations employee | employee@demo.crm.local         |
 
 The seed also writes a fictional brand, Northstar Advisory. Change it under CRM → Workspace settings.
 

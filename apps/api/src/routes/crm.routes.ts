@@ -350,7 +350,7 @@ router.get('/analytics', async (req, res) => {
   try {
     // 1. Weekly lead inflow for the last 8 weeks, per brand table
     const brandTables = [
-      { key: 'etaxwala', table: 'leads', label: 'ETaxwala' },
+      { key: 'etaxwala', table: 'leads', label: 'Main leads' },
       { key: 'sahakar', table: 'leads_sahakarsamridhi', label: 'Sahakar' },
       { key: 'udyami', table: 'leads_udyamikisan', label: 'Udyami' },
     ];
@@ -713,7 +713,7 @@ router.get('/leads', async (req, res) => {
     if (search) {
       const q = String(search).trim().replace(/\\/g, '\\\\').replace(/'/g, "''");
       whereConditions.push(
-        `(l.name LIKE '%${q}%' OR l.contact LIKE '%${q}%' OR l.email LIKE '%${q}%' OR l.city LIKE '%${q}%' OR l.state LIKE '%${q}%' OR l.source LIKE '%${q}%' OR COALESCE(l.lead_note, '') LIKE '%${q}%' OR l.service LIKE '%${q}%' OR CAST(l.id AS CHAR) LIKE '%${q}%' OR l.service IN (SELECT CAST(sv.service_id AS CHAR) FROM services sv WHERE sv.service_name LIKE '%${q}%') OR l.id IN (SELECT la.lead_id FROM lead_assign la LEFT JOIN users au ON au.id = la.assign_to LEFT JOIN staff_users asu ON asu.id = la.assign_to WHERE au.username LIKE '%${q}%' OR asu.name LIKE '%${q}%'))`
+        `(l.name LIKE '%${q}%' OR l.contact LIKE '%${q}%' OR l.email LIKE '%${q}%' OR l.city LIKE '%${q}%' OR l.state LIKE '%${q}%' OR l.source LIKE '%${q}%' OR COALESCE(l.lead_note, '') LIKE '%${q}%' OR l.service LIKE '%${q}%' OR CAST(l.id AS CHAR) LIKE '%${q}%')`
       );
     }
 
@@ -917,7 +917,7 @@ router.get('/leads', async (req, res) => {
             ? 'Udyami Kisan'
             : tableName === 'leads_sahakarsamridhi'
               ? 'Sahakar Samriddhi'
-              : 'ETaxwala'),
+              : 'Main'),
         addedBy: l.source || '',
         isAssign: Boolean(l.is_assign),
         assignTo: assign?.assign_to
@@ -1051,7 +1051,7 @@ router.get('/leads/:id', async (req, res) => {
     }
 
     let lead: any = await prisma.leads.findUnique({ where: { id: leadId } });
-    let source = lead?.source || 'ETaxwala';
+    let source = lead?.source || 'Main';
 
     if (!lead) {
       const uLead: any[] = await prisma.$queryRawUnsafe(
@@ -1219,7 +1219,10 @@ router.post('/leads/import', async (req, res) => {
     const companyId =
       brand === 'udyamikisan' ? 'UDDYOMI001' : brand === 'sahakar' ? 'SAHAKAR01' : 'etaxwala';
     const addedBy = Number((req as any).user?.user_id) || 1;
-    const clip = (v: unknown, max: number) => String(v ?? '').trim().slice(0, max);
+    const clip = (v: unknown, max: number) =>
+      String(v ?? '')
+        .trim()
+        .slice(0, max);
 
     let inserted = 0;
     let skipped = 0;
@@ -5469,27 +5472,27 @@ router.post(
       );
       const leadId = lead[0]?.id;
 
-    const newCustomer = await prisma.customers.create({
-      data: {
-        lead_id: leadId,
-        name: customer_name,
-        business: customer_businessName || '',
-        email: customer_email,
-        contact: customer_mobile,
-        service: String(customer_service_id || customer_service || '1'),
-        service_price: Number(customer_total_service_price) || 0,
-        state: customer_state || '',
-        city: customer_city || '',
-        password: await hashPassword(`reset-${Date.now()}-${customer_email || 'client'}`),
-        company_id: 'ETax1',
-        customer_token: 'cust_' + Date.now(),
-        added_by: staffUserId,
-        is_approve: 1,
-        date: new Date(),
-      } as any,
-    });
+      const newCustomer = await prisma.customers.create({
+        data: {
+          lead_id: leadId,
+          name: customer_name,
+          business: customer_businessName || '',
+          email: customer_email,
+          contact: customer_mobile,
+          service: String(customer_service_id || customer_service || '1'),
+          service_price: Number(customer_total_service_price) || 0,
+          state: customer_state || '',
+          city: customer_city || '',
+          password: await hashPassword(`reset-${Date.now()}-${customer_email || 'client'}`),
+          company_id: 'ETax1',
+          customer_token: 'cust_' + Date.now(),
+          added_by: staffUserId,
+          is_approve: 1,
+          date: new Date(),
+        } as any,
+      });
 
-    const newCustId = newCustomer.id;
+      const newCustId = newCustomer.id;
 
       // Count the old customer's orders BEFORE transferring this order —
       // afterwards the moved order no longer belongs to them
@@ -11347,15 +11350,15 @@ router.get('/facebook-import-leads', async (req, res) => {
   try {
     const accessToken = await getFacebookPageToken();
     if (!accessToken) {
-      return res.status(500).json({
+      return res.status(400).json({
         success: false,
         error:
-          'Facebook token not found. Add it in social_accounts or FACEBOOK_PAGE_ACCESS_TOKEN env.',
+          'Facebook is not connected for this workspace. Add a page token in Workspace settings or FACEBOOK_PAGE_ACCESS_TOKEN.',
       });
     }
 
-    const companyId = 'ETax1';
-    const addedBy = 2000;
+    const companyId = process.env.COMPANY_CODE || 'TENANT';
+    const addedBy = Number((req as any).user?.user_id || (req as any).user?.id || 0) || 1;
     let totalInserted = 0;
     const errors: string[] = [];
 

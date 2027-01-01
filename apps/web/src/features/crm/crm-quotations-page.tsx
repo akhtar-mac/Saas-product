@@ -845,7 +845,7 @@ export function CrmQuotationsPage() {
     setActiveQuote(q);
     setCurrentView('preview');
     const totals = getTotals(q);
-    const text = `Hello ${q.customerName},\n\nGreetings from Etaxwala Corporate Services!\n\nHere is your official Quotation (*${q.quotationNo}*) dated ${q.date}.\n*Subject:* ${q.subject || 'Tax & Legal Services'}\n\n*Total Amount:* ₹${totals.finalTotal.toLocaleString('en-IN')}\n\nPlease review the official PDF attached and let us know if you have any questions.\n\nThank you,\nEtaxwala Team\nContact: +91 98765 43210`;
+    const text = `Hello ${q.customerName},\n\nGreetings from ${brand.companyName}!\n\nHere is your official Quotation (*${q.quotationNo}*) dated ${q.date}.\n*Subject:* ${q.subject || 'Tax & Legal Services'}\n\n*Total Amount:* ₹${totals.finalTotal.toLocaleString('en-IN')}\n\nPlease review the official PDF attached and let us know if you have any questions.\n\nThank you,\n${brand.companyName} Team\nContact: ${brand.supportPhone || brand.supportEmail}`;
     const encoded = encodeURIComponent(text);
     const cleanPhone = (q.mobile || '').replace(/\D/g, '');
     const url = cleanPhone
@@ -2087,19 +2087,24 @@ export function CrmQuotationsPage() {
               {/* Brand Logo & Name */}
               <div className="space-y-2">
                 <div className="flex items-center gap-3">
-                  <img
-                    src="/logo_black.png"
-                    alt="ETaxwala"
-                    className="print-logo h-12 w-auto object-contain"
-                    style={{ maxWidth: '180px' }}
-                  />
+                  {brand.logoUrl ? (
+                    <img
+                      src={brand.logoUrl}
+                      alt={brand.companyName}
+                      className="print-logo h-12 w-auto object-contain"
+                      style={{ maxWidth: '180px' }}
+                    />
+                  ) : (
+                    <p className="text-lg font-extrabold text-slate-900">{brand.companyName}</p>
+                  )}
                 </div>
                 <p className="print-company-details text-xs text-slate-500 max-w-sm leading-relaxed">
-                  Etaxwala Corporate Services Private Limited
+                  {brand.legalName || brand.companyName}
                   <br />
-                  CIN: U74999MH2021PTC361234 | GSTIN: 27AAACE1234H1Z5
+                  {brand.gstin ? `GSTIN: ${brand.gstin}` : brand.tagline}
                   <br />
-                  Corporate Office: 402 Business Bay, M.G. Road, Pune - 411001
+                  {[brand.address, brand.city, brand.state].filter(Boolean).join(', ') ||
+                    'Address is set in Workspace settings'}
                 </p>
               </div>
 
@@ -2284,26 +2289,28 @@ export function CrmQuotationsPage() {
                     <div>
                       <span className="font-semibold text-slate-500">Account Name: </span>
                       <span className="font-bold text-slate-900">
-                        Etaxwala Corporate Services Pvt Ltd
+                        {brand.bankAccounts[0]?.accountName || brand.legalName || brand.companyName}
                       </span>
                     </div>
                     <div>
-                      <span className="font-semibold text-slate-500">Bank Name: </span>HDFC Bank Ltd
+                      <span className="font-semibold text-slate-500">Bank Name: </span>
+                      {brand.bankAccounts[0]?.bankName || 'Set in Workspace settings'}
                     </div>
                     <div>
                       <span className="font-semibold text-slate-500">Account No: </span>
-                      50200067891234
+                      {brand.bankAccounts[0]?.accountNumber || '—'}
                     </div>
                     <div>
-                      <span className="font-semibold text-slate-500">IFSC Code: </span>HDFC0000123
+                      <span className="font-semibold text-slate-500">IFSC Code: </span>
+                      {brand.bankAccounts[0]?.ifsc || '—'}
                     </div>
                     <div>
-                      <span className="font-semibold text-slate-500">Branch: </span>M.G. Road
-                      Branch, Pune
+                      <span className="font-semibold text-slate-500">Branch: </span>
+                      {brand.bankAccounts[0]?.branch || '—'}
                     </div>
                     <div>
                       <span className="font-semibold text-slate-500">UPI ID: </span>
-                      etaxwala@hdfcbank
+                      {brand.upiPrimary || brand.bankAccounts[0]?.upiId || '—'}
                     </div>
                   </div>
                 </div>
@@ -2328,7 +2335,7 @@ export function CrmQuotationsPage() {
 
                 <div className="text-right space-y-4">
                   <div className="text-slate-900 font-bold">
-                    For Etaxwala Corporate Services Pvt Ltd
+                    For {brand.legalName || brand.companyName}
                   </div>
                   <div className="h-12 flex items-center justify-end">
                     <div className="print-seal-box px-4 py-1.5 border-2 border-dashed border-blue-300 text-blue-600 rounded-lg font-serif italic text-xs font-bold bg-blue-50/50">
@@ -2341,8 +2348,10 @@ export function CrmQuotationsPage() {
 
               {/* Bottom Footer Line */}
               <div className="print-footer mt-8 pt-4 border-t border-slate-100 text-center text-[10px] text-slate-400">
-                Etaxwala Corporate Services Pvt Ltd | www.etaxwala.com | Support: +91 98765 43210 |
-                support@etaxwala.com
+                {brand.legalName || brand.companyName}
+                {brand.websiteUrl ? ` | ${brand.websiteUrl}` : ''}
+                {brand.supportPhone ? ` | Support: ${brand.supportPhone}` : ''}
+                {brand.supportEmail ? ` | ${brand.supportEmail}` : ''}
               </div>
             </div>
           </div>

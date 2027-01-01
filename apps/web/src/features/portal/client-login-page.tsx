@@ -12,8 +12,10 @@ import {
   EyeOff,
 } from 'lucide-react';
 import { useAuthStore } from '@/store/auth-store';
+import { BrandMark, useBrand } from '@/lib/branding';
 
 export default function ClientLoginPage() {
+  const brand = useBrand();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -51,10 +53,10 @@ export default function ClientLoginPage() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (useOtp) {
-      doDirectLogin(identifier || 'rajesh@apextech.in', otp || '123456');
+      doDirectLogin(identifier, otp);
       return;
     }
-    doDirectLogin(identifier || 'rajesh@apextech.in', password || 'Password@123');
+    doDirectLogin(identifier, password);
   };
 
   const features = [
@@ -73,9 +75,9 @@ export default function ClientLoginPage() {
         <div className="absolute top-0 left-0 right-0 h-1 bg-multicolor" />
 
         {/* Logo top-left */}
-        <div className="absolute top-8 left-10">
+        <div className="absolute top-8 left-10 right-10 z-10">
           <Link to="/">
-            <img src="/logo_black.png" alt="ETaxwala" className="h-9 w-auto" />
+            <BrandMark className="h-9" />
           </Link>
         </div>
 
@@ -83,7 +85,7 @@ export default function ClientLoginPage() {
         <div className="relative w-full max-w-sm mx-auto">
           <img
             src="/ca_login_illus.jpg"
-            alt="ETaxwala CA Expert"
+            alt={`${brand.companyName} advisor`}
             className="w-full rounded-3xl shadow-2xl object-cover"
             style={{ aspectRatio: '3/4' }}
           />
@@ -111,7 +113,7 @@ export default function ClientLoginPage() {
           {/* Mobile logo */}
           <div className="lg:hidden text-center">
             <Link to="/">
-              <img src="/logo_black.png" alt="ETaxwala" className="h-9 w-auto mx-auto" />
+              <BrandMark className="h-9 mx-auto" />
             </Link>
           </div>
 
@@ -136,7 +138,7 @@ export default function ClientLoginPage() {
               </div>
             )}
             {/* ⚡ 1-Click Demo Client Access */}
-            <div className="bg-amber-50/90 border border-amber-200/90 p-3.5 rounded-2xl flex items-center justify-between gap-3 shadow-sm">
+            <div className="bg-amber-50/90 border border-amber-200/90 p-3.5 rounded-2xl flex flex-wrap items-center justify-between gap-3 shadow-sm">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-xl bg-amber-500/15 flex items-center justify-center text-amber-700 font-bold text-sm shrink-0">
                   ⚡
@@ -145,17 +147,17 @@ export default function ClientLoginPage() {
                   <span className="text-xs font-bold text-amber-900 block">
                     Demo Client Portal Access
                   </span>
-                  <span className="text-[11px] text-amber-700 font-mono">
-                    rajesh@apextech.in • Rajesh Sharma
+                  <span className="text-[11px] text-amber-700 font-mono break-all">
+                    ishita.rao@client.demo.crm.local • Ishita Rao
                   </span>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => {
-                  setIdentifier('rajesh@apextech.in');
-                  setPassword('Password@123');
-                  doDirectLogin('rajesh@apextech.in', 'Password@123');
+                  setIdentifier('ishita.rao@client.demo.crm.local');
+                  setPassword('Demo@12345');
+                  doDirectLogin('ishita.rao@client.demo.crm.local', 'Demo@12345');
                 }}
                 className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow-sm transition-all shrink-0 cursor-pointer"
               >

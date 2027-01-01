@@ -313,8 +313,8 @@ export default function SuperAdminDashboard() {
               </span>
             </div>
             <p className="text-white/55 text-xs max-w-xl">
-              Real-time unified intelligence across ETaxwala CRM · Udyami Kisan · Sahakar Samriddhi
-              · {fmt(stats?.dbTables)} DB tables
+              Real-time workspace intelligence across the main book and partner books ·{' '}
+              {fmt(stats?.dbTables)} DB tables
             </p>
           </div>
 
@@ -492,7 +492,7 @@ export default function SuperAdminDashboard() {
           <div className="space-y-4 text-xs">
             {[
               {
-                label: 'ETaxwala Main CRM',
+                label: 'Main CRM',
                 count: stats?.leadsByBrand?.etaxwala,
                 color: '#003A66',
                 bg: 'bg-brand-navy',

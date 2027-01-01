@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { MapPin, MapPinOff } from 'lucide-react';
 import { api, CalendarDay, MonthSummary, monthLabel, todayIST } from './hrms-api';
+import { readBrowserLocation } from './ess/ess-location';
 import {
   AttendanceCalendar,
   Card,
@@ -31,41 +32,6 @@ function clock(total: number) {
     .join(':');
 }
 
-function locate(): Promise<{ latitude: number; longitude: number; accuracy?: number }> {
-  if (!('geolocation' in navigator)) {
-    return Promise.reject(
-      Object.assign(new Error('This browser cannot share your location.'), { code: 'UNSUPPORTED' })
-    );
-  }
-  return new Promise((resolve, reject) => {
-    navigator.geolocation.getCurrentPosition(
-      (p) =>
-        resolve({
-          latitude: p.coords.latitude,
-          longitude: p.coords.longitude,
-          accuracy: p.coords.accuracy,
-        }),
-      (err) => {
-        if (err.code === err.PERMISSION_DENIED) {
-          reject(
-            Object.assign(
-              new Error(
-                'Location permission is off. Allow location for this site in the browser settings, then try the punch again.'
-              ),
-              { code: 'DENIED' }
-            )
-          );
-        } else if (err.code === err.TIMEOUT) {
-          reject(new Error('Location timed out. Move near a window and try again.'));
-        } else {
-          reject(new Error('Could not read your location. Try again.'));
-        }
-      },
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
-    );
-  });
-}
-
 export default function EmployeeAttendancePage() {
   const [month, setMonth] = useState(todayIST().slice(0, 7));
   const [days, setDays] = useState<CalendarDay[]>([]);
@@ -73,7 +39,6 @@ export default function EmployeeAttendancePage() {
   const [session, setSession] = useState<Session | null>(null);
   const [busy, setBusy] = useState(false);
   const [locErr, setLocErr] = useState('');
-  const [denied, setDenied] = useState(false);
   const [tick, setTick] = useState(0);
   const [loadErr, setLoadErr] = useState('');
   const toast = useToast();
@@ -112,19 +77,21 @@ export default function EmployeeAttendancePage() {
     setBusy(true);
     setLocErr('');
     try {
-      const pos = await locate();
-      setDenied(false);
+      const fix = await readBrowserLocation();
       const action = session?.open ? 'out' : 'in';
+      const body = fix.ok
+        ? { action, latitude: fix.lat, longitude: fix.lng, accuracy: fix.accuracy ?? undefined }
+        : { action };
       const r = await api<{ data: { warning: string | null; session: Session } }>(
         '/v1/crm/profile/me/punch',
-        { method: 'POST', body: { action, ...pos } }
+        { method: 'POST', body }
       );
       setSession(r.data.session);
+      if (!fix.ok) setLocErr(fix.message);
       if (r.data.warning) toast.err(r.data.warning);
       else toast.ok(action === 'in' ? 'Punched in' : 'Punched out');
       load();
     } catch (e: any) {
-      if (e?.code === 'DENIED') setDenied(true);
       setLocErr(e.message || 'Punch failed');
     } finally {
       setBusy(false);
@@ -137,7 +104,7 @@ export default function EmployeeAttendancePage() {
       <PageHeader
         icon={<MapPin className="w-5 h-5" />}
         title="Attendance"
-        subtitle="Punch uses this browser’s location. Dates are DD-MM-YYYY, times are IST."
+        subtitle="Punch uses this browser’s location when it is available. Dates are DD-MM-YYYY, times are IST."
       />
       <Card>
         <div className="flex flex-col items-center text-center gap-3 py-2">
@@ -159,7 +126,7 @@ export default function EmployeeAttendancePage() {
           )}
           <button
             type="button"
-            disabled={busy || denied || (!open && !!session?.check_out)}
+            disabled={busy || (!open && !!session?.check_out)}
             onClick={punch}
             className={`w-44 h-44 rounded-full text-white text-xl font-extrabold shadow-lg disabled:opacity-50 ${
               open ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'
@@ -167,13 +134,12 @@ export default function EmployeeAttendancePage() {
           >
             {busy ? 'Reading location…' : open ? 'Punch out' : 'Punch in'}
           </button>
-          {denied && (
+          {locErr && (
             <div className="flex items-start gap-2 text-left max-w-md rounded-xl border border-amber-200 bg-amber-50 px-3 py-2">
               <MapPinOff className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
               <p className="text-xs text-amber-900">{locErr}</p>
             </div>
           )}
-          {!denied && locErr && <p className="text-xs text-rose-600 max-w-md">{locErr}</p>}
         </div>
       </Card>
 

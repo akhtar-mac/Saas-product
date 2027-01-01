@@ -13,17 +13,6 @@ export function getPersistentDisbursementRoot(): string {
   if (process.env.DISBURSEMENT_UPLOADS_DIR?.trim()) {
     return path.resolve(process.env.DISBURSEMENT_UPLOADS_DIR.trim());
   }
-  // Live Hostinger API files belong under api.etaxwala.in. Never write under
-  // api.dnyanvedh.com, even when that domain folder exists on the same account.
-  const etaxwalaPersistent = path.join(
-    os.homedir(),
-    'domains',
-    'api.etaxwala.in',
-    'uploads-persistent'
-  );
-  if (fs.existsSync(etaxwalaPersistent)) {
-    return path.join(etaxwalaPersistent, 'disbursements');
-  }
   if (fs.existsSync('/workspace')) {
     return path.join('/workspace', 'uploads-persistent', 'disbursements');
   }

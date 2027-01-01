@@ -22,19 +22,12 @@ describe('disbursement persistent upload path', () => {
     expect(getPersistentDisbursementRoot()).toBe(path.resolve('/tmp/custom-disbursement-uploads'));
   });
 
-  it('writes under api.etaxwala.in and never under api.dnyanvedh.com', () => {
+  it('falls back to the local persistent uploads folder', () => {
     delete process.env.DISBURSEMENT_UPLOADS_DIR;
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'etax-home-'));
-    const dnyanvedh = path.join(home, 'domains', 'api.dnyanvedh.com');
-    const etaxPersistent = path.join(home, 'domains', 'api.etaxwala.in', 'uploads-persistent');
-    fs.mkdirSync(dnyanvedh, { recursive: true });
-    fs.writeFileSync(path.join(dnyanvedh, 'DO_NOT_UPLOAD_HERE'), 'blocked');
-    fs.mkdirSync(etaxPersistent, { recursive: true });
-    vi.spyOn(os, 'homedir').mockReturnValue(home);
-
     const root = getPersistentDisbursementRoot();
-    expect(root).toBe(path.join(etaxPersistent, 'disbursements'));
-    expect(root.includes('api.dnyanvedh.com')).toBe(false);
+    expect(root.endsWith(path.join('uploads-persistent', 'disbursements'))).toBe(true);
+    expect(root.includes('etaxwala')).toBe(false);
+    expect(root.includes('dnyanvedh')).toBe(false);
   });
 
   it('still finds older files in the per-version uploads folder', () => {

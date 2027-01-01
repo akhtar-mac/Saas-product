@@ -69,7 +69,7 @@ export default function CrmLoginPage() {
           role: roleMap[user.role_name] || RoleType.SALES_EMPLOYEE,
           roles: mappedRoles,
           roleIds: Array.isArray(user.role_ids) ? user.role_ids : [user.role_id || 7],
-          companyId: 'etaxwala',
+          companyId: 'tenant',
           status: 1,
           isOnline: true,
           lastLoginAt: new Date().toISOString(),
@@ -173,7 +173,7 @@ export default function CrmLoginPage() {
                   <Mail className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
                   <input
                     type="email"
-                    placeholder="admin@etaxwala.com"
+                    placeholder="admin@demo.crm.local"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     className="w-full pl-10 pr-4 py-3 rounded-xl border border-[#EAE6DD] text-sm text-slate-900 focus:outline-none focus:border-[#7C3AED] focus:ring-2 focus:ring-[#7C3AED]/20 transition-all bg-white"

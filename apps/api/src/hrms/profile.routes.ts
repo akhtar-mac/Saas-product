@@ -382,11 +382,16 @@ router.post(
   h(async (req, res) => {
     const { me, row } = await myRow(req);
     const body = punchSchema.parse(req.body ?? {});
-    const result = await recordPunch(row, body, {
-      source: me.ctx.profile.source,
-      id: me.ctx.profile.id,
-      name: me.name,
-    });
+    const result = await recordPunch(
+      row,
+      body,
+      {
+        source: me.ctx.profile.source,
+        id: me.ctx.profile.id,
+        name: me.name,
+      },
+      req
+    );
     audit(req, res, me, {
       module: 'Profile',
       action: body.action === 'in' ? 'attendance.punch_in' : 'attendance.punch_out',

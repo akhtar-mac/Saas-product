@@ -19,6 +19,7 @@ interface Branch {
   longitude: number | null;
   radius_meters: number;
   geofence_mode: 'off' | 'flag' | 'block';
+  office_networks?: string | null;
 }
 
 export default function HrShiftsPage() {
@@ -40,7 +41,9 @@ export default function HrShiftsPage() {
     longitude: '',
     radius_meters: 150,
     geofence_mode: 'flag' as Branch['geofence_mode'],
+    office_networks: '',
   });
+  const [policy, setPolicy] = useState({ require_location: false, allow_office_network: true });
   const [who, setWho] = useState('');
   const [shiftId, setShiftId] = useState('');
   const [branchId, setBranchId] = useState('');
@@ -50,11 +53,15 @@ export default function HrShiftsPage() {
       api<{ data: Shift[] }>('/v1/crm/hrms/shifts'),
       api<{ data: Branch[] }>('/v1/crm/hrms/branches'),
       api<{ data: StaffProfile[] }>('/v1/crm/hrms/employees'),
+      api<{ data: { require_location: boolean; allow_office_network: boolean } }>(
+        '/v1/crm/hrms/attendance/settings'
+      ),
     ])
-      .then(([s, b, p]) => {
+      .then(([s, b, p, settings]) => {
         setShifts(s.data);
         setBranches(b.data);
         setStaff(p.data);
+        setPolicy(settings.data);
         setErr('');
       })
       .catch((e) => setErr(e.message));
@@ -88,6 +95,7 @@ export default function HrShiftsPage() {
         longitude: '',
         radius_meters: 150,
         geofence_mode: 'flag',
+        office_networks: '',
       });
       toast.ok('Branch saved');
       load();
@@ -124,6 +132,44 @@ export default function HrShiftsPage() {
         subtitle="A shift has a start, an end and grace minutes. A branch can block or flag punches outside its radius."
       />
       {err && <Notice tone="rose">{err}</Notice>}
+      <Card title="Punch rules" icon={<MapPin className="w-4 h-4" />}>
+        <div className="flex flex-wrap gap-4 text-xs">
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={policy.require_location}
+              onChange={async (e) => {
+                const next = { ...policy, require_location: e.target.checked };
+                setPolicy(next);
+                try {
+                  await api('/v1/crm/hrms/attendance/settings', { method: 'PUT', body: next });
+                  toast.ok('Punch rules saved');
+                } catch (err: any) {
+                  toast.err(err.message);
+                }
+              }}
+            />
+            Require a location unless the punch is on an office network
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={policy.allow_office_network}
+              onChange={async (e) => {
+                const next = { ...policy, allow_office_network: e.target.checked };
+                setPolicy(next);
+                try {
+                  await api('/v1/crm/hrms/attendance/settings', { method: 'PUT', body: next });
+                  toast.ok('Punch rules saved');
+                } catch (err: any) {
+                  toast.err(err.message);
+                }
+              }}
+            />
+            Accept a coarse punch from a saved office network
+          </label>
+        </div>
+      </Card>
       <div className="grid lg:grid-cols-2 gap-4">
         <Card title="Shifts" icon={<Clock3 className="w-4 h-4" />}>
           <ul className="space-y-2 mb-4">
@@ -194,6 +240,7 @@ export default function HrShiftsPage() {
                 </div>
                 <p className="text-slate-500 mt-0.5">
                   {b.latitude ?? '—'}, {b.longitude ?? '—'} · {b.radius_meters} m
+                  {b.office_networks ? ` · networks ${b.office_networks}` : ''}
                 </p>
               </li>
             ))}
@@ -254,6 +301,15 @@ export default function HrShiftsPage() {
                 <option value="flag">Flag the punch</option>
                 <option value="block">Block the punch</option>
               </select>
+            </label>
+            <label className="col-span-2">
+              <span className={labelCls}>Office network IPs</span>
+              <input
+                className={inputCls}
+                placeholder="203.0.113.10, 203.0.113.11"
+                value={branch.office_networks}
+                onChange={(e) => setBranch({ ...branch, office_networks: e.target.value })}
+              />
             </label>
             <div className="col-span-2">
               <button className="btn-multicolor btn-sm" onClick={addBranch}>

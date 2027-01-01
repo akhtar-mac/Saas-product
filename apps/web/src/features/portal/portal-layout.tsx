@@ -15,6 +15,7 @@ import {
   Video,
 } from 'lucide-react';
 import { useAuthStore } from '@/store/auth-store';
+import { BrandMark } from '@/lib/branding';
 import { SignOutConfirmModal } from '@/components/ui/sign-out-modal';
 
 export default function PortalLayout() {
@@ -74,7 +75,7 @@ export default function PortalLayout() {
       {/* Mobile Header */}
       <div className="md:hidden flex items-center justify-between p-4 bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
         <Link to="/portal" className="flex items-center gap-2">
-          <img src="/logo_black.png" alt="ETaxwala" className="h-7 w-auto" />
+          <BrandMark className="h-7" />
           <span className="badge badge-gold text-[10px]">Client Portal</span>
         </Link>
 
@@ -107,7 +108,7 @@ export default function PortalLayout() {
           {/* Brand Header */}
           <div className="p-4 border-b border-slate-100 flex items-center justify-between">
             <Link to="/" className="flex items-center gap-2.5">
-              <img src="/logo_black.png" alt="ETaxwala" className="h-8 w-auto" />
+              <BrandMark className="h-8" />
             </Link>
             <button
               onClick={() => setSidebarOpen(false)}

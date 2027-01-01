@@ -12,7 +12,10 @@
  */
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
+import dotenv from 'dotenv';
 import { documentRecord } from '../src/hrms/hrms-core.js';
+
+dotenv.config();
 
 const prisma = new PrismaClient();
 const PASSWORD = 'Demo@12345';
@@ -55,8 +58,32 @@ const STAFF = [
     name: 'Leela Menon',
     email: 'marketing.lead@demo.crm.local',
     role: 5,
-    userType: 5,
+    userType: 11,
     title: 'Marketing lead',
+  },
+  {
+    id: 8806,
+    name: 'Kavya Shah',
+    email: 'accounts.officer@demo.crm.local',
+    role: 2,
+    userType: 2,
+    title: 'Accounts officer',
+  },
+  {
+    id: 8807,
+    name: 'Rohit Sen',
+    email: 'website.manager@demo.crm.local',
+    role: 15,
+    userType: 15,
+    title: 'Website manager',
+  },
+  {
+    id: 8808,
+    name: 'Anil Desai',
+    email: 'employee@demo.crm.local',
+    role: 8,
+    userType: 7,
+    title: 'Operations employee',
   },
 ];
 
@@ -140,7 +167,8 @@ async function step(label: string, fn: () => Promise<void>) {
     await fn();
     console.log(`ok  ${label}`);
   } catch (err) {
-    console.log(`skip ${label}: ${(err as Error).message.split('\n')[0]}`);
+    const message = err instanceof Error ? err.message : String(err);
+    console.log(`skip ${label}: ${message.split('\n').filter(Boolean).slice(0, 3).join(' | ')}`);
   }
 }
 
@@ -151,7 +179,9 @@ async function main() {
   const hash = await bcrypt.hash(PASSWORD, 10);
 
   await step('staff_users', async () => {
-    await prisma.$executeRawUnsafe(`DELETE FROM staff_users WHERE email LIKE '%@demo.crm.local'`);
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM staff_users WHERE email LIKE '%@demo.crm.local' OR id BETWEEN 8801 AND 8808`
+    );
     for (const person of STAFF) {
       await prisma.$executeRawUnsafe(
         `INSERT INTO staff_users
@@ -188,7 +218,7 @@ async function main() {
   // has no legacy code and the manager codes differ, so pin each demo person to the intended RBAC role.
   await step('rbac roles for demo people', async () => {
     await prisma.$executeRawUnsafe(
-      `DELETE FROM rbac_user_access WHERE user_source = 'users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM rbac_user_access WHERE user_source = 'users' AND user_id BETWEEN 8801 AND 8808`
     );
     for (const person of STAFF) {
       await prisma.$executeRawUnsafe(
@@ -239,7 +269,7 @@ async function main() {
       await prisma.$executeRawUnsafe(
         `INSERT INTO leads
           (id, name, email, contact, service, state, city, lead_note, added_by, is_assign, lead_type, is_customer, is_payment, company_id, source, date, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, '[synthetic] demo lead', 8803, ?, ?, 0, 0, 'TENANT', 'SYNTHETIC', CURDATE(), NOW(), NOW())`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, '[synthetic] demo lead', 8803, ?, ?, 0, 0, 'TENANT', 'Main', CURDATE(), NOW(), NOW())`,
         id,
         name,
         email,
@@ -403,7 +433,7 @@ async function main() {
 
   await step('HRMS attendance, leave, holiday', async () => {
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_attendance_records WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_attendance_records WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8808`
     );
     await prisma.$executeRawUnsafe(
       `DELETE FROM hr_leave_requests WHERE user_source = 'staff_users' AND user_id = 8803`
@@ -412,7 +442,7 @@ async function main() {
       `DELETE FROM hr_holidays WHERE title = 'Synthetic foundation day'`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM staff_profiles WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM staff_profiles WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8808`
     );
     for (const person of STAFF) {
       await prisma.$executeRawUnsafe(
@@ -437,7 +467,7 @@ async function main() {
     );
     await prisma.$executeRawUnsafe(
       `INSERT INTO hr_holidays (holiday_date, title, holiday_type, description, is_active)
-       VALUES ('2026-12-25', 'Synthetic foundation day', 'company', 'Demo holiday. Not a real observance.', 1)`
+         VALUES ('2027-01-26', 'Synthetic foundation day', 'company', 'Demo holiday. Not a real observance.', 1)`
     );
   });
 
@@ -465,22 +495,22 @@ async function main() {
     const holidayDay = pastWeekday(10);
 
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_punch_events WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_punch_events WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8808`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_notifications WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_notifications WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8808`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_employee_documents WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_employee_documents WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8808`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_leave_balances WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_leave_balances WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8808`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_shift_assignments WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_shift_assignments WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8808`
     );
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_branch_assignments WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805`
+      `DELETE FROM hr_branch_assignments WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8808`
     );
     await prisma.$executeRawUnsafe(
       `DELETE FROM hr_shifts WHERE name IN ('General day', 'Early desk', 'Flex afternoon')`
@@ -490,7 +520,7 @@ async function main() {
     );
     await prisma.$executeRawUnsafe(`DELETE FROM hr_holidays WHERE title = 'Synthetic staff day'`);
     await prisma.$executeRawUnsafe(
-      `DELETE FROM hr_attendance_records WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8805 AND attendance_date < CURDATE()`
+      `DELETE FROM hr_attendance_records WHERE user_source = 'staff_users' AND user_id BETWEEN 8801 AND 8808`
     );
 
     await prisma.$executeRawUnsafe(
@@ -733,6 +763,55 @@ async function main() {
        ON DUPLICATE KEY UPDATE company_name = VALUES(company_name), legal_name = VALUES(legal_name),
          support_email = VALUES(support_email), quote_prefix = VALUES(quote_prefix)`
     );
+  });
+
+  await step('disbursements, exit dates, rbac overrides, import samples', async () => {
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM disbursement_requests WHERE request_code LIKE 'SYN-%'`
+    );
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM disbursement_topups WHERE reference_no = 'SYN-TOPUP'`
+    );
+    await prisma.$executeRawUnsafe(`DELETE FROM disbursement_wallets WHERE officer_id = 8806`);
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO disbursement_wallets (officer_id, balance, total_funded, total_disbursed, is_active)
+       VALUES (8806, 25000, 30000, 5000, 1)`
+    );
+    const wallet = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT id FROM disbursement_wallets WHERE officer_id = 8806 LIMIT 1`
+    );
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO disbursement_topups (wallet_id, officer_id, admin_id, amount, payment_mode, reference_no, notes)
+       VALUES (?, 8806, 8801, 30000, 'BANK_TRANSFER', 'SYN-TOPUP', 'Synthetic float')`,
+      Number(wallet[0]?.id)
+    );
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO disbursement_requests
+        (request_code, requester_id, officer_id, amount, purpose_category, purpose_description, payee_phone, status)
+       VALUES ('SYN-REQ-1', 8803, 8806, 1500, 'Client filing', 'Synthetic courier for a demo filing', '9000001888', 'PENDING')`
+    );
+    await prisma
+      .$executeRawUnsafe(
+        `UPDATE staff_profiles SET exit_date = '2026-12-15' WHERE user_source = 'staff_users' AND user_id = 8808`
+      )
+      .catch(() => undefined);
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM rbac_user_permission_overrides WHERE user_id = 8803 AND permission_key = 'leads:view_all'`
+    );
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO rbac_user_permission_overrides (user_source, user_id, permission_key, effect, granted_by, reason)
+       VALUES ('users', 8803, 'leads:view_all', 'grant', 8801, 'Synthetic demo grant')`
+    );
+    await prisma
+      .$executeRawUnsafe(
+        `UPDATE leads SET source = 'Facebook', lead_note = 'Synthetic Facebook import sample' WHERE id = 880011`
+      )
+      .catch(() => undefined);
+    await prisma
+      .$executeRawUnsafe(
+        `UPDATE leads SET source = 'Excel', lead_note = 'Synthetic Excel import sample' WHERE id = 880012`
+      )
+      .catch(() => undefined);
   });
 
   console.log('');

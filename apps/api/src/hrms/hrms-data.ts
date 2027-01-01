@@ -269,7 +269,19 @@ export async function loadStaff(
 
 export async function loadOne(p: Principal): Promise<StaffRow | null> {
   const rows = await loadStaff({ only: [p], includeInactive: true });
-  return rows[0] || null;
+  if (rows[0]) return rows[0];
+  // Demo and imported rows may store staff_users while the live directory is users
+  // (or the reverse). Resolve the twin account by email so leave approval still works.
+  const table = p.source === 'users' ? 'users' : 'staff_users';
+  const emailCol = 'email';
+  const found: any[] = await prisma.$queryRawUnsafe(
+    `SELECT ${emailCol} AS email FROM ${table} WHERE id = ? LIMIT 1`,
+    p.id
+  );
+  const email = found[0]?.email ? String(found[0].email).toLowerCase() : '';
+  if (!email) return null;
+  const twins = await loadStaff({ includeInactive: true });
+  return twins.find((row) => (row.email || '').toLowerCase() === email) || null;
 }
 
 /** Which staff_profiles columns a caller may write (others are ignored). */

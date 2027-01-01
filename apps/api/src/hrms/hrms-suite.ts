@@ -4,7 +4,7 @@
  * Every call checks the table exists and stays quiet when it does not.
  */
 import { prisma } from '../config/db.js';
-import { hasTable } from '../rbac/schema-features.js';
+import { hasColumn, hasTable } from '../rbac/schema-features.js';
 import type { UserSource } from '../rbac/rbac.service.js';
 import {
   DEFAULT_LEAVE_QUOTAS,
@@ -32,6 +32,11 @@ import {
 } from './hrms-data.js';
 import { HttpError } from './hrms-http.js';
 import { reverseGeocode } from './hrms-geocode.js';
+import {
+  branchOfficeNetworks,
+  readAttendancePolicy,
+  requestMatchesOfficeNetwork,
+} from './attendance-settings.js';
 
 const n = (v: any) => (typeof v === 'bigint' ? Number(v) : v == null ? v : Number(v));
 const s = (v: any) => (v == null ? null : String(v));
@@ -45,6 +50,7 @@ export interface BranchRow {
   longitude: number | null;
   radius_meters: number;
   geofence_mode: GeofenceMode;
+  office_networks: string | null;
   is_active: boolean;
 }
 
@@ -82,13 +88,15 @@ const mapBranch = (r: any): BranchRow => ({
   longitude: numOrNull(r.longitude),
   radius_meters: n(r.radius_meters) || 150,
   geofence_mode: (r.geofence_mode || 'flag') as GeofenceMode,
+  office_networks: s(r.office_networks),
   is_active: Boolean(n(r.is_active ?? 1)),
 });
 
 export async function listBranches(includeInactive = false): Promise<BranchRow[]> {
   if (!(await hasTable('hr_branches'))) return [];
+  const extra = (await hasColumn('hr_branches', 'office_networks')) ? ', office_networks' : '';
   const rows: any[] = await prisma.$queryRawUnsafe(
-    `SELECT id, name, address, latitude, longitude, radius_meters, geofence_mode, is_active
+    `SELECT id, name, address, latitude, longitude, radius_meters, geofence_mode, is_active${extra}
        FROM hr_branches ${includeInactive ? '' : 'WHERE is_active = 1'} ORDER BY name`
   );
   return rows.map(mapBranch);
@@ -102,10 +110,12 @@ export async function saveBranch(
     longitude?: number | null;
     radius_meters: number;
     geofence_mode: GeofenceMode;
+    office_networks?: string | null;
   },
   id?: number
 ): Promise<BranchRow> {
   if (!(await hasTable('hr_branches'))) throw new HttpError(503, 'Branch table is not added yet.');
+  const networksReady = await hasColumn('hr_branches', 'office_networks');
   if (id) {
     await prisma.$executeRawUnsafe(
       `UPDATE hr_branches SET name=?, address=?, latitude=?, longitude=?, radius_meters=?, geofence_mode=? WHERE id=?`,
@@ -117,6 +127,13 @@ export async function saveBranch(
       input.geofence_mode,
       id
     );
+    if (networksReady) {
+      await prisma.$executeRawUnsafe(
+        `UPDATE hr_branches SET office_networks=? WHERE id=?`,
+        input.office_networks || null,
+        id
+      );
+    }
   } else {
     await prisma.$executeRawUnsafe(
       `INSERT INTO hr_branches (name, address, latitude, longitude, radius_meters, geofence_mode)
@@ -128,6 +145,13 @@ export async function saveBranch(
       input.radius_meters,
       input.geofence_mode
     );
+    if (networksReady && input.office_networks) {
+      await prisma.$executeRawUnsafe(
+        `UPDATE hr_branches SET office_networks=? WHERE name=?`,
+        input.office_networks,
+        input.name
+      );
+    }
   }
   const rows = await listBranches(true);
   const found = id ? rows.find((b) => b.id === id) : rows.find((b) => b.name === input.name);
@@ -699,8 +723,13 @@ export async function sessionView(staff: StaffRow) {
 
 export async function recordPunch(
   staff: StaffRow,
-  input: { action: 'in' | 'out'; latitude: number; longitude: number; accuracy?: number },
-  actor: { source: UserSource; id: number; name: string }
+  input: { action: 'in' | 'out'; latitude?: number; longitude?: number; accuracy?: number },
+  actor: { source: UserSource; id: number; name: string },
+  req?: {
+    headers?: Record<string, unknown> | null;
+    ip?: string | null;
+    socket?: { remoteAddress?: string | null } | null;
+  }
 ) {
   if (!(await hasTable('hr_attendance_records')))
     throw new HttpError(503, 'Attendance is not switched on yet.', 'HR_TABLES_MISSING');
@@ -722,15 +751,29 @@ export async function recordPunch(
   }
 
   const branch = await branchFor(who);
-  const fence = geofenceDecision({
-    lat: input.latitude,
-    lng: input.longitude,
-    branch:
-      branch && branch.latitude != null && branch.longitude != null
-        ? { lat: branch.latitude, lng: branch.longitude, radiusMeters: branch.radius_meters }
-        : null,
-    mode: branch?.geofence_mode ?? 'off',
-  });
+  const policy = await readAttendancePolicy();
+  const hasFix = input.latitude != null && input.longitude != null;
+  const networks = await branchOfficeNetworks(branch?.id);
+  const onOfficeNetwork =
+    policy.allow_office_network && req ? requestMatchesOfficeNetwork(req, networks) : false;
+  if (!hasFix && policy.require_location && !onOfficeNetwork) {
+    throw new HttpError(
+      400,
+      'Location is required for this punch. Allow location, or punch from a saved office network.',
+      'LOCATION_REQUIRED'
+    );
+  }
+  const fence = hasFix
+    ? geofenceDecision({
+        lat: input.latitude as number,
+        lng: input.longitude as number,
+        branch:
+          branch && branch.latitude != null && branch.longitude != null
+            ? { lat: branch.latitude, lng: branch.longitude, radiusMeters: branch.radius_meters }
+            : null,
+        mode: onOfficeNetwork ? 'off' : (branch?.geofence_mode ?? 'off'),
+      })
+    : { outcome: 'allow' as const, inside: onOfficeNetwork ? true : null, distanceMeters: null };
   if (fence.outcome === 'block') {
     throw new HttpError(
       403,
@@ -738,7 +781,14 @@ export async function recordPunch(
       'GEOFENCE_BLOCKED'
     );
   }
-  const geo = await reverseGeocode(input.latitude, input.longitude);
+  const geo = hasFix
+    ? await reverseGeocode(input.latitude as number, input.longitude as number)
+    : {
+        address: onOfficeNetwork
+          ? `Inside ${branch?.name || 'the office'} via the office network`
+          : 'Location was not available',
+        source: 'coordinates' as const,
+      };
   const clock = nowISTClock();
   const warning =
     fence.outcome === 'flag'
@@ -795,8 +845,8 @@ export async function recordPunch(
       who.id,
       today,
       input.action,
-      input.latitude,
-      input.longitude,
+      hasFix ? input.latitude : null,
+      hasFix ? input.longitude : null,
       input.accuracy == null ? null : Math.round(input.accuracy),
       geo.address.slice(0, 300),
       geo.source,

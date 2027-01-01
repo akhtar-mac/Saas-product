@@ -17,6 +17,7 @@
     "build:web": "pnpm --filter @etaxwala/web build",
     "build:api": "pnpm --filter @etaxwala/api build",
     "seo:generate": "node scripts/generate-seo.cjs",
+    "db:setup": "pnpm --filter @etaxwala/api db:setup",
     "prepare": "husky"
   },
   "devDependencies": {

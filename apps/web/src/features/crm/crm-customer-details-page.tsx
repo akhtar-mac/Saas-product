@@ -215,7 +215,7 @@ export default function CrmCustomerDetailsPage() {
                       {customer.contact || '-'}
                     </td>
                     <td className="py-2.5 px-3 text-slate-600">{customer.email || '-'}</td>
-                    <td className="py-2.5 px-3 text-slate-600">{customer.password || '-'}</td>
+                    <td className="py-2.5 px-3 text-slate-600">Hidden</td>
                     <td className="py-2.5 px-3 text-slate-600">{customer.state || '-'}</td>
                     <td className="py-2.5 px-3 text-slate-600">{customer.city || '-'}</td>
                     <td className="py-2.5 px-3 text-slate-800 font-medium">

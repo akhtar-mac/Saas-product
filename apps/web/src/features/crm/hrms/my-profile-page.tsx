@@ -5,6 +5,7 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { BrandMark } from '@/lib/branding';
 import {
   BadgeCheck,
   CalendarCheck2,
@@ -90,7 +91,7 @@ function IdCardView({
       <div className="bg-[#003a66] px-4 pt-3 pb-12 text-white relative">
         <div className="flex items-center justify-between">
           <div className="bg-white/95 rounded-md px-2 py-1">
-            <img src="/logo_black.png" alt="ETaxwala" className="h-5 w-auto" />
+            <BrandMark className="h-5" />
           </div>
           <span className="text-[9.5px] font-bold tracking-[0.18em] uppercase text-white/80">
             Staff ID
